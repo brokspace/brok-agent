@@ -336,6 +336,62 @@ mod tests {
         }
     }
 
+    /// A model server that takes its time. It reports whether the client hung
+    /// up: before the answer starts (`headers` false) or while it streams.
+    async fn slow_model(headers: bool) -> (String, tokio::sync::oneshot::Receiver<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (hung_up, observed) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0; 4096];
+            assert!(socket.read(&mut buffer).await.unwrap() > 0, "a request");
+            if headers {
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                socket.write_all(head.as_bytes()).await.unwrap();
+                let piece = "data: {\"choices\":[{\"delta\":{\"content\":\"more \"}}]}\n\n";
+                while socket.write_all(piece.as_bytes()).await.is_ok() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            } else {
+                // Nothing is sent: reading returns once the client closes.
+                while socket.read(&mut buffer).await.is_ok_and(|n| n > 0) {}
+            }
+            let _ = hung_up.send(());
+        });
+        (url, observed)
+    }
+
+    /// Stopping the task that answers closes the request to the model.
+    #[tokio::test]
+    async fn dropping_an_answer_hangs_up_on_the_model() {
+        use futures_util::StreamExt;
+        for headers in [false, true] {
+            let (url, hung_up) = slow_model(headers).await;
+            let client = super::LlmClient::new(&provider(&url, None)).unwrap();
+            let (started, mut first) = tokio::sync::mpsc::channel(1);
+            let answer = tokio::spawn(async move {
+                let stream = client.stream(&[super::Message::user("SLOW")]).await.unwrap();
+                let mut stream = std::pin::pin!(stream);
+                while let Some(delta) = stream.next().await {
+                    delta.unwrap();
+                    let _ = started.try_send(());
+                }
+            });
+            if headers {
+                first.recv().await.expect("the answer is streaming");
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            answer.abort();
+            tokio::time::timeout(std::time::Duration::from_secs(5), hung_up)
+                .await
+                .unwrap_or_else(|_| panic!("the model request stayed open (headers: {headers})"))
+                .unwrap();
+        }
+    }
+
     #[test]
     fn failures_say_what_to_do_next() {
         use super::{LlmError, explain};

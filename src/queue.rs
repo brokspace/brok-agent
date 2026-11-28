@@ -2,11 +2,14 @@
 //! number wait, and the rest are told the agent is busy. Each question costs
 //! a search, a prompt and a model call, so a burst must not start them all.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Instant;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::AbortHandle;
+use uuid::Uuid;
 
 /// Questions answered at the same time.
 pub const MAX_ACTIVE: usize = 4;
@@ -79,6 +82,31 @@ impl Ticket {
     }
 }
 
+/// The questions admitted and not yet finished, by request id, so that one
+/// whose requester left can be stopped. Stopping drops its work, which closes
+/// the request to the model and frees its places in the queue.
+#[derive(Debug, Default)]
+pub struct Pending(HashMap<Uuid, AbortHandle>);
+
+impl Pending {
+    /// Follows the task answering `request`.
+    pub fn track(&mut self, request: Uuid, task: AbortHandle) {
+        self.0.retain(|_, task| !task.is_finished());
+        self.0.insert(request, task);
+    }
+
+    /// Stops the answer to `request`; `false` when there was nothing to stop.
+    pub fn cancel(&mut self, request: Uuid) -> bool {
+        match self.0.remove(&request) {
+            Some(task) if !task.is_finished() => {
+                task.abort();
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -122,6 +150,28 @@ mod tests {
         first.await.unwrap();
         second.run(async {}).await;
         assert!(queue.admit().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_question_stops_and_frees_its_place() {
+        let queue = AskQueue::new(1, 0);
+        let mut pending = Pending::default();
+        let request = Uuid::new_v4();
+        let task = tokio::spawn(queue.admit().unwrap().run(std::future::pending::<()>()));
+        pending.track(request, task.abort_handle());
+        tokio::task::yield_now().await;
+
+        assert!(!pending.cancel(Uuid::new_v4()), "another request is left alone");
+        assert!(pending.cancel(request));
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(queue.admit().is_some(), "the place is free");
+        assert!(!pending.cancel(request), "nothing left to stop");
+
+        let finished = tokio::spawn(async {});
+        let handle = finished.abort_handle();
+        finished.await.unwrap();
+        pending.track(request, handle);
+        assert!(!pending.cancel(request), "a finished answer is not reported as stopped");
     }
 
     #[tokio::test]
