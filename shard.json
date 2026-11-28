@@ -48,24 +48,24 @@
   },
   "releases": {
     "linux-aarch64": {
-      "url": "https://github.com/brokspace/brok-agent/releases/download/v0.5.2/brok-agent-linux-aarch64",
-      "sha256": "1755e4b210f7da92cc37f697f4b71616ceab1776dbd1947250100b3908993aae"
+      "url": "https://github.com/brokspace/brok-agent/releases/download/v0.5.3/brok-agent-linux-aarch64",
+      "sha256": "7822fa053c0761e6e15b10e427bf8ab43e38a991e3a4cd46851db2cd16674059"
     },
     "linux-x86_64": {
-      "url": "https://github.com/brokspace/brok-agent/releases/download/v0.5.2/brok-agent-linux-x86_64",
-      "sha256": "7250d6c31abb2386533796470a6519e6a2e19c9ef20e992b5ee68f57a0397c41"
+      "url": "https://github.com/brokspace/brok-agent/releases/download/v0.5.3/brok-agent-linux-x86_64",
+      "sha256": "5e7bc6e3015617370b39c399ebfbfafebb8ae03a245a4b9239917c35d507ae08"
     },
     "macos-aarch64": {
-      "url": "https://github.com/brokspace/brok-agent/releases/download/v0.5.2/brok-agent-macos-aarch64",
-      "sha256": "39b7151d1bff9e0a22c741add310e9fad6dc01d093185881b605c286c940dd2a"
+      "url": "https://github.com/brokspace/brok-agent/releases/download/v0.5.3/brok-agent-macos-aarch64",
+      "sha256": "d21eb3ada3582d59e6e0745ed04a62f5df40fa9e83a6f4b8a4caf2efc9f029ad"
     },
     "macos-x86_64": {
-      "url": "https://github.com/brokspace/brok-agent/releases/download/v0.5.2/brok-agent-macos-x86_64",
-      "sha256": "4a3dc902049bfccc5f78681637b77869e9c2a6b11e560ab0803e31c7feea5bb5"
+      "url": "https://github.com/brokspace/brok-agent/releases/download/v0.5.3/brok-agent-macos-x86_64",
+      "sha256": "3c8024089fcdde82aa9cfb7feedb5b3067e3486bddca09adac985758e41f1e8a"
     },
     "windows-x86_64": {
-      "url": "https://github.com/brokspace/brok-agent/releases/download/v0.5.2/brok-agent-windows-x86_64.exe",
-      "sha256": "1025b1452792c3497815e97a48c06f510c647daaca5a21e08cd27fea43a7e27e"
+      "url": "https://github.com/brokspace/brok-agent/releases/download/v0.5.3/brok-agent-windows-x86_64.exe",
+      "sha256": "3120b5598ac932c8060a97a99fdcb9e7b1e43106e90a0264fbaf6767ae1f54f0"
     }
   }
 }
