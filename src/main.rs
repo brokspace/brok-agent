@@ -28,7 +28,7 @@ use brok_sdk::prelude::*;
 use tokio::time::MissedTickBehavior;
 use tracing_subscriber::EnvFilter;
 
-use crate::queue::AskQueue;
+use crate::queue::{AskQueue, Pending};
 use crate::review::Reviewer;
 use crate::settings::{AgentSettings, LlmConfig};
 use crate::tracker::Tracker;
@@ -100,6 +100,7 @@ async fn run() -> anyhow::Result<()> {
         Arc::clone(&dirty),
     ));
     let asks = AskQueue::default();
+    let mut pending = Pending::default();
     tracing::info!(workspace = %context.workspace_root.display(), "brok-agent ready");
 
     loop {
@@ -116,13 +117,21 @@ async fn run() -> anyhow::Result<()> {
                 Some(event) if event.is::<AskRequest>() => {
                     // Neither branch waits here, so shutdown is handled even when full.
                     if let Some(ticket) = asks.admit() {
+                        let request = event.id;
                         let work = ask::handle(client.clone(), event, Arc::clone(&settings), Arc::clone(&llm), members, Arc::clone(&dirty));
-                        tokio::spawn(ticket.run(work));
+                        pending.track(request, tokio::spawn(ticket.run(work)).abort_handle());
                     } else {
                         tracing::warn!("too many questions at once; refusing one");
                         tokio::spawn(ask::refuse_busy(client.clone(), event));
                     }
                 }
+                Some(event) if event.is::<RequestCancelled>() => match event.decode::<RequestCancelled>() {
+                    Ok(cancelled) if pending.cancel(cancelled.request) => {
+                        tracing::info!("question stopped: whoever asked has left");
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(error = %e, "malformed cancellation"),
+                },
                 Some(event) => tracing::debug!(topic = %event.topic, "ignoring event"),
             },
             _ = tokio::signal::ctrl_c() => break,
