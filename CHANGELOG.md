@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+
+- Release files carry a build provenance attestation, checked with `gh attestation verify <file> --repo brokspace/brok-agent` ([brok#44](https://github.com/brokspace/brok/issues/44)).
+
 ### Changed
 
 - README: installing with Homebrew and APT.
