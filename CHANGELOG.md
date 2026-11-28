@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Changed
+
+- README: installing with Homebrew and APT.
+
 ## [0.5.3] - 2026-11-28
 
 ### Fixed
