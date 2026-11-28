@@ -26,9 +26,20 @@ is picked up without a restart.
 
 ## Install
 
+The [brok install script](https://github.com/brokspace/brok#install) installs
+both programs. To install the agent on its own:
+
 ```sh
-cargo install brok-agent   # put it on PATH (or next to the `brok` binary)
-brok init                  # finds it and installs it into .brokspace/shards/
+brew install brokspace/brok/brok-agent   # Homebrew (macOS and Linux)
+sudo apt install brok-agent              # APT, after adding the Brokspace repository
+cargo install brok-agent                 # Cargo; put it on PATH or next to `brok`
+```
+
+The [getting started guide](https://github.com/brokspace/brok/blob/main/docs/getting-started.md#1-install-brok)
+shows how to add the APT repository. Then, in your project:
+
+```sh
+brok init                  # finds the agent and installs it into .brokspace/shards/
 ```
 
 `brok init` discovers the agent through `brok-agent --manifest`, which prints
