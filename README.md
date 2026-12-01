@@ -99,6 +99,26 @@ With events, an idle workspace costs no `git` process at all (polling starts abo
 repository's `HEAD` and refs, including those of submodules and linked worktrees. git stays the source of truth: an
 event only makes the agent run its usual scan.
 
+### When a hosted model runs out
+
+`llm.fallback` names a provider **on this machine** that answers when another one refuses because of a quota
+or rate limit. It is off unless set, and it needs a brok that knows the key.
+
+```yaml
+llm:
+  default: anthropic
+  fallback: ollama
+  providers:
+    ollama: { base_url: http://localhost:11434/v1, model: qwen2.5-coder:7b, max_input_tokens: 6000 }
+    anthropic: { base_url: https://api.anthropic.com/v1, model: claude-sonnet-5-5, api_key_env: ANTHROPIC_API_KEY }
+```
+
+- Only HTTP 429 and 402, and the matching "out of credit" or "rate limit" messages, switch, and only before
+  the answer starts. Any other failure is reported as before.
+- The fallback must be on a loopback address: a question is never sent to another hosted provider.
+- The prompt is rebuilt for the local model: `providers.<name>.max_input_tokens`, or 6000 estimated tokens.
+- `AskDone` names the provider and model that answered.
+
 API keys are **never** stored in `brok.yml`: a provider names the environment variable that holds its key
 (`api_key_env`). The shard manifest only lets `*_API_KEY`, `OPENAI_*` and proxy variables through.
 

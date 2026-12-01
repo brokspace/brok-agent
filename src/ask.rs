@@ -5,18 +5,18 @@
 //! the requester as `agent:ask.chunk` replies, closed by `agent:ask.done`
 //! (or `agent:ask.error`).
 
-use std::pin::pin;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
 use brok_sdk::prelude::*;
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 
 use crate::context::{Limit, MESSAGE_OVERHEAD_TOKENS, TokenUsage, deduplicate, estimate_tokens, prefer_modified};
 use crate::guardrails::{redact_secrets, validate_prompt};
-use crate::llm::{LlmClient, Message, explain};
-use crate::settings::{AgentSettings, LlmConfig};
+use crate::llm::{LlmClient, LlmError, Message, explain};
+use crate::settings::{AgentSettings, LlmConfig, LlmProvider};
 
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -154,23 +154,17 @@ async fn answer(
     let ask: AskRequest = request.decode().context("malformed agent:ask payload")?;
     validate_prompt(&ask.prompt)?;
     let (provider_name, provider) = llm.resolve(ask.provider.as_deref())?;
-    let mut provider = provider.clone();
-    let tuning = &settings.context;
-    if tuning.max_input_tokens.is_some() && provider.max_tokens.is_none() {
-        provider.max_tokens = tuning.reserved_output_tokens;
-    }
-    let explained = |e| anyhow::anyhow!(explain(&e, provider_name, &provider));
-    let model = LlmClient::new(&provider).map_err(explained)?;
+    let primary = Target { name: provider_name, provider, settings: tuned(settings, provider, false) };
 
     let base = settings.system_prompt.as_deref().unwrap_or(DEFAULT_SYSTEM_PROMPT);
     let system = system_prompt(base, ask.skill.as_ref());
     if let Some(skill) = &ask.skill {
         tracing::info!(skill = %skill.name, "running skill");
     }
-    let budget = Budget::plan(settings, &system, &ask);
+    let adaptive = Budget::plan(&primary.settings, &system, &ask).adaptive;
 
     let limit = ask.context_chunks.unwrap_or(settings.context_chunks);
-    let candidates = if budget.adaptive { (limit * 2).min(64) } else { limit };
+    let candidates = if adaptive { (limit * 2).min(64) } else { limit };
     let mut hits = if candidates == 0 {
         Vec::new()
     } else {
@@ -183,21 +177,113 @@ async fn answer(
             }
         }
     };
-    if budget.adaptive && tuning.prefer_modified {
+    let tuning = &settings.context;
+    if adaptive && tuning.prefer_modified {
         let dirty = dirty.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         hits = prefer_modified(hits, &dirty);
     }
     if tuning.deduplicate {
         hits = deduplicate(hits);
     }
-    let context = assemble_limited(&hits, budget.context);
+
+    let fallback = llm.fallback_for(provider_name).map(|(name, provider)| Target {
+        name,
+        provider,
+        settings: tuned(settings, provider, true),
+    });
+    let mut answer = open_with_fallback(primary, fallback, &system, &ask, &hits).await?;
+    let mut delta = answer.first.take();
+    while let Some(text) = delta {
+        client.reply(request, &AskChunk { text: text? }).await?;
+        delta = answer.rest.next().await;
+    }
+    Ok(AskDone { provider: answer.provider, model: answer.model, sources: answer.sources })
+}
+
+/// Tokens a fallback model is given when nothing says how much it takes:
+/// local models usually take far less than hosted ones.
+const FALLBACK_INPUT_TOKENS: usize = 6_000;
+
+/// A provider to ask, and the settings its prompt is built with.
+struct Target<'a> {
+    name: &'a str,
+    provider: &'a LlmProvider,
+    settings: AgentSettings,
+}
+
+/// The settings with the token budget of this provider: the smaller of the
+/// provider's and the configured one. A fallback always has a budget.
+fn tuned(settings: &AgentSettings, provider: &LlmProvider, fallback: bool) -> AgentSettings {
+    let mut settings = settings.clone();
+    let configured = settings.context.max_input_tokens;
+    settings.context.max_input_tokens = match (provider.max_input_tokens, configured) {
+        (Some(model), Some(configured)) => Some(model.min(configured)),
+        (Some(model), None) => Some(model),
+        (None, configured) if fallback => {
+            Some(configured.map_or(FALLBACK_INPUT_TOKENS, |c| c.min(FALLBACK_INPUT_TOKENS)))
+        }
+        (None, configured) => configured,
+    };
+    settings
+}
+
+type Deltas = Pin<Box<dyn Stream<Item = Result<String, LlmError>> + Send>>;
+
+/// An answer that has started.
+struct Opened {
+    provider: String,
+    model: String,
+    sources: Vec<SourceRef>,
+    first: Option<Result<String, LlmError>>,
+    rest: Deltas,
+}
+
+/// Asks `primary`; when it is out of quota or rate limited before answering,
+/// asks `fallback`.
+async fn open_with_fallback(
+    primary: Target<'_>,
+    fallback: Option<Target<'_>>,
+    system: &str,
+    ask: &AskRequest,
+    hits: &[SearchHit],
+) -> anyhow::Result<Opened> {
+    let name = primary.name;
+    let provider = primary.provider;
+    let error = match open(&primary, system, ask, hits).await {
+        Ok(opened) => return Ok(opened),
+        Err(error) => error,
+    };
+    let Some(fallback) = fallback.filter(|_| error.out_of_quota()) else {
+        return Err(anyhow::anyhow!(explain(&error, name, provider)));
+    };
+    tracing::warn!(provider = name, fallback = fallback.name, "out of quota or rate limited; asking the fallback");
+    open(&fallback, system, ask, hits).await.map_err(|e| {
+        anyhow::anyhow!(
+            "`{name}` is out of quota or rate limited, and the fallback failed: {}",
+            explain(&e, fallback.name, fallback.provider)
+        )
+    })
+}
+
+/// Builds the prompt for `target`, sends it and waits for the answer to
+/// start, so that a refusal can still be answered by another model.
+async fn open(target: &Target<'_>, system: &str, ask: &AskRequest, hits: &[SearchHit]) -> Result<Opened, LlmError> {
+    let settings = &target.settings;
+    let mut provider = target.provider.clone();
+    if settings.context.max_input_tokens.is_some() && provider.max_tokens.is_none() {
+        provider.max_tokens = settings.context.reserved_output_tokens;
+    }
+    let model = LlmClient::new(&provider)?;
+
+    let budget = Budget::plan(settings, system, ask);
+    let context = assemble_limited(hits, budget.context);
     if context.redactions > 0 {
         tracing::info!(count = context.redactions, "redacted secrets from the context");
     }
-
     let history = history_messages(&ask.history, budget.history);
-    let usage = budget.usage_of(&system, &history, &ask.prompt, &context.text);
+    let usage = budget.usage_of(system, &history, &ask.prompt, &context.text);
     tracing::info!(
+        provider = target.name,
         estimated_prompt_tokens = usage.total(),
         system = usage.system,
         history = usage.history,
@@ -207,14 +293,21 @@ async fn answer(
         sources = context.sources.len(),
         "prompt assembled"
     );
-    let mut messages = vec![Message::system(&system)];
+    let mut messages = vec![Message::system(system)];
     messages.extend(history);
     messages.push(Message::user(user_message(&ask.prompt, &context.text)));
-    let mut deltas = pin!(model.stream(&messages).await.map_err(explained)?);
-    while let Some(delta) = deltas.next().await {
-        client.reply(request, &AskChunk { text: delta? }).await?;
-    }
-    Ok(AskDone { provider: provider_name.to_owned(), model: model.model().to_owned(), sources: context.sources })
+    let mut rest: Deltas = Box::pin(model.stream(&messages).await?);
+    let first = match rest.next().await {
+        Some(Err(error)) if error.out_of_quota() => return Err(error),
+        first => first,
+    };
+    Ok(Opened {
+        provider: target.name.to_owned(),
+        model: model.model().to_owned(),
+        sources: context.sources,
+        first,
+        rest,
+    })
 }
 
 /// Earlier turns kept for a follow-up question.
@@ -582,6 +675,129 @@ mod tests {
         let mut s = AgentSettings::default();
         s.context.max_input_tokens = Some(max);
         s
+    }
+
+    /// A model server that gives one fixed response and keeps what it got.
+    async fn model_server(response: String) -> (LlmProvider, Arc<std::sync::Mutex<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = LlmProvider {
+            base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+            model: "m".into(),
+            api_key_env: None,
+            temperature: None,
+            max_tokens: None,
+            max_input_tokens: None,
+        };
+        let seen = Arc::new(std::sync::Mutex::new(String::new()));
+        let kept = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                let mut buffer = [0; 4096];
+                // Headers, then as much body as they announce.
+                loop {
+                    let read = socket.read(&mut buffer).await.unwrap_or(0);
+                    request.extend_from_slice(&buffer[..read]);
+                    let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                    let complete = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+                        let length = head.lines().find_map(|l| l.strip_prefix("content-length: "));
+                        length.and_then(|l| l.trim().parse::<usize>().ok()).is_none_or(|l| body.len() >= l)
+                    });
+                    if read == 0 || complete {
+                        break;
+                    }
+                }
+                *kept.lock().unwrap() = String::from_utf8_lossy(&request).into_owned();
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (provider, seen)
+    }
+
+    fn reply(status: &str, body: &str) -> String {
+        format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+    }
+
+    fn streamed(data: &str) -> String {
+        reply("200 OK", &format!("data: {data}\n\ndata: [DONE]\n\n"))
+    }
+
+    async fn ask_with(primary: &LlmProvider, fallback: Option<&LlmProvider>) -> anyhow::Result<(String, String)> {
+        let settings = AgentSettings::default();
+        let target =
+            |name, provider, is_fallback| Target { name, provider, settings: tuned(&settings, provider, is_fallback) };
+        // More context than a fallback model is given.
+        let hits = vec![hit("a.rs", &"a".repeat(15_000)), hit("b.rs", &"b".repeat(8_000))];
+        let mut opened = open_with_fallback(
+            target("hosted", primary, false),
+            fallback.map(|f| target("local", f, true)),
+            "sys",
+            &ask("q"),
+            &hits,
+        )
+        .await?;
+        let mut text = String::new();
+        let mut delta = opened.first.take();
+        while let Some(piece) = delta {
+            text.push_str(&piece?);
+            delta = opened.rest.next().await;
+        }
+        Ok((opened.provider, text))
+    }
+
+    #[tokio::test]
+    async fn a_model_out_of_quota_hands_over_to_the_fallback_with_a_smaller_prompt() {
+        let answer = streamed(r#"{"choices":[{"delta":{"content":"from here"}}]}"#);
+        for refusal in
+            [reply("429 Too Many Requests", "slow down"), streamed(r#"{"error":{"message":"Rate limit reached"}}"#)]
+        {
+            let (hosted, sent_hosted) = model_server(refusal).await;
+            let (local, sent_local) = model_server(answer.clone()).await;
+            let got = ask_with(&hosted, Some(&local)).await.unwrap();
+            assert_eq!(got, ("local".to_owned(), "from here".to_owned()));
+            let (big, small) = (sent_hosted.lock().unwrap().len(), sent_local.lock().unwrap().len());
+            assert!(small < FALLBACK_INPUT_TOKENS * 4 && small < big, "{small} of {big}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_quota_errors_with_a_fallback_switch() {
+        let (local, asked) = model_server(streamed(r#"{"choices":[{"delta":{"content":"x"}}]}"#)).await;
+        let (broken, _) = model_server(reply("500 Internal Server Error", "boom")).await;
+        let error = ask_with(&broken, Some(&local)).await.unwrap_err().to_string();
+        assert!(error.contains("HTTP 500"), "{error}");
+        assert!(asked.lock().unwrap().is_empty(), "the fallback was not asked");
+
+        let (limited, _) = model_server(reply("429 Too Many Requests", "")).await;
+        let error = ask_with(&limited, None).await.unwrap_err().to_string();
+        assert!(error.contains("HTTP 429") && !error.contains("fallback"), "{error}");
+
+        let error = ask_with(&limited, Some(&broken)).await.unwrap_err().to_string();
+        assert!(error.contains("`hosted` is out of quota") && error.contains("HTTP 500"), "{error}");
+    }
+
+    #[test]
+    fn each_provider_gets_its_own_budget() {
+        let provider = |max_input_tokens| LlmProvider {
+            base_url: "http://localhost/v1".into(),
+            model: "m".into(),
+            api_key_env: None,
+            temperature: None,
+            max_tokens: None,
+            max_input_tokens,
+        };
+        let budget = |settings: &AgentSettings, model, fallback| {
+            tuned(settings, &provider(model), fallback).context.max_input_tokens
+        };
+        let unset = AgentSettings::default();
+        assert_eq!(budget(&unset, None, false), None, "unchanged without any setting");
+        assert_eq!(budget(&unset, None, true), Some(FALLBACK_INPUT_TOKENS));
+        assert_eq!(budget(&unset, Some(30_000), true), Some(30_000));
+        assert_eq!(budget(&token_settings(2_000), None, true), Some(2_000));
+        assert_eq!(budget(&token_settings(50_000), None, true), Some(FALLBACK_INPUT_TOKENS));
+        assert_eq!(budget(&token_settings(50_000), Some(8_000), false), Some(8_000));
     }
 
     #[test]

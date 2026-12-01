@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Added
 
+- An opt-in switch to a local model: with `llm.fallback`, a question refused by a quota or rate limit is answered by that provider on this machine, with a prompt sized for it ([#82](https://github.com/brokspace/brok-agent/issues/82)).
 - Release files carry a build provenance attestation, checked with `gh attestation verify <file> --repo brokspace/brok-agent` ([brok#44](https://github.com/brokspace/brok/issues/44)).
 
 ### Changed
