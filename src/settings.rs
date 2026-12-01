@@ -157,6 +157,9 @@ pub struct LlmConfig {
     pub default: String,
     /// Providers keyed by name.
     pub providers: BTreeMap<String, LlmProvider>,
+    /// Provider on this machine that answers when another one is out of quota
+    /// or rate limited. Unset: no switching.
+    pub fallback: Option<String>,
 }
 
 /// An OpenAI-compatible chat completions endpoint.
@@ -175,12 +178,33 @@ pub struct LlmProvider {
     /// Completion token limit.
     #[serde(default)]
     pub max_tokens: Option<u32>,
+    /// Estimated tokens a prompt for this model may use.
+    #[serde(default)]
+    pub max_input_tokens: Option<usize>,
+}
+
+impl LlmProvider {
+    /// Whether the model server is on this machine (a loopback address). The
+    /// URL is read the way the request will be sent.
+    pub fn runs_here(&self) -> bool {
+        reqwest::Url::parse(&self.base_url).ok().is_some_and(|url| {
+            let host = url.host_str().unwrap_or_default().trim_start_matches('[').trim_end_matches(']');
+            host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        })
+    }
 }
 
 impl LlmConfig {
     /// Parses the routing table; `null` yields an empty table.
     pub fn from_value(value: &Value) -> Result<Self, SettingsError> {
         parse(value, "llm")
+    }
+
+    /// The provider that may answer instead of `name`. Only one on this
+    /// machine qualifies, so brok never sends a question somewhere new.
+    pub fn fallback_for(&self, name: &str) -> Option<(&str, &LlmProvider)> {
+        let fallback = self.fallback.as_deref().filter(|&fallback| fallback != name)?;
+        self.providers.get_key_value(fallback).filter(|(_, p)| p.runs_here()).map(|(k, v)| (k.as_str(), v))
     }
 
     /// Picks `requested`, else the default provider, else the only one.
@@ -252,6 +276,39 @@ mod tests {
             }
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn only_a_provider_on_this_machine_is_a_fallback() {
+        let provider = |url: &str| serde_json::json!({ "base_url": url, "model": "m" });
+        for here in
+            ["http://localhost:11434/v1", "http://127.0.0.1:1234/v1", "http://127.8.8.8/v1", "http://[::1]:80/v1"]
+        {
+            let llm = LlmConfig::from_value(
+                &serde_json::json!({ "fallback": "other", "providers": { "other": provider(here) } }),
+            )
+            .unwrap();
+            assert_eq!(llm.fallback_for("hosted").map(|(name, _)| name), Some("other"), "{here}");
+            assert!(llm.fallback_for("other").is_none(), "never itself");
+        }
+        for elsewhere in [
+            "https://api.example.com/v1",
+            "http://192.168.0.10:11434/v1",
+            "http://localhost.example.com/v1",
+            "http://127.0.0.1@example.com/v1",
+            "http://example.com\\@localhost/v1",
+            "not a url",
+        ] {
+            let llm = LlmConfig::from_value(
+                &serde_json::json!({ "fallback": "other", "providers": { "other": provider(elsewhere) } }),
+            )
+            .unwrap();
+            assert!(llm.fallback_for("hosted").is_none(), "{elsewhere}");
+        }
+        let unset =
+            LlmConfig::from_value(&serde_json::json!({ "providers": { "other": provider("http://localhost/v1") } }))
+                .unwrap();
+        assert!(unset.fallback_for("hosted").is_none());
     }
 
     #[test]
