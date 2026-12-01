@@ -38,6 +38,26 @@ pub enum LlmError {
     Decode(String),
 }
 
+impl LlmError {
+    /// Whether the provider will not answer because of a quota or rate limit,
+    /// so that another model may.
+    pub fn out_of_quota(&self) -> bool {
+        // The messages providers use when the account has nothing left.
+        const SPENT: [&str; 4] =
+            ["insufficient_quota", "exceeded your current quota", "credit balance is too low", "billing_hard_limit"];
+        let says = |text: &str, words: &[&str]| {
+            let text = text.to_ascii_lowercase();
+            words.iter().any(|word| text.contains(word))
+        };
+        match self {
+            Self::Status { status: 402 | 429, .. } => true,
+            Self::Status { status: 400 | 403, body } => says(body, &SPENT),
+            Self::Api(message) => says(message, &SPENT) || says(message, &["rate limit", "rate_limit"]),
+            _ => false,
+        }
+    }
+}
+
 /// What to tell the person asking when the model cannot be used: what
 /// happened and one thing to do next. Never includes the API key, nor
 /// credentials written in the URL.
@@ -143,10 +163,14 @@ impl LlmClient {
             Some(var) => Some(std::env::var(var).map_err(|_| LlmError::MissingApiKey(var.clone()))?),
             None => None,
         };
-        let http = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
-            .user_agent(concat!("brok-agent/", env!("CARGO_PKG_VERSION")))
-            .build()?;
+            .user_agent(concat!("brok-agent/", env!("CARGO_PKG_VERSION")));
+        // A model on this machine is never reached through a proxy.
+        if provider.runs_here() {
+            builder = builder.no_proxy();
+        }
+        let http = builder.build()?;
         Ok(Self {
             http,
             endpoint: format!("{}/chat/completions", provider.base_url.trim_end_matches('/')),
@@ -331,6 +355,7 @@ mod tests {
             base_url: base_url.into(),
             model: "coder:7b".into(),
             api_key_env: api_key_env.map(str::to_owned),
+            max_input_tokens: None,
             temperature: None,
             max_tokens: None,
         }
@@ -408,6 +433,31 @@ mod tests {
         assert!(explain(&status(500), "example", &hosted).contains("HTTP 500"));
         let hidden = explain(&LlmError::MissingApiKey("MY_TOKEN".into()), "example", &hosted);
         assert!(hidden.contains("may not read MY_TOKEN") && hidden.contains("_API_KEY"), "{hidden}");
+    }
+
+    #[test]
+    fn quota_and_rate_limits_are_told_apart_from_other_failures() {
+        use super::LlmError;
+        let status = |status, body: &str| LlmError::Status { status, body: body.into() };
+        for spent in [
+            status(429, ""),
+            status(402, ""),
+            status(400, r#"{"error":{"message":"Your credit balance is too low"}}"#),
+            status(403, r#"{"error":{"code":"insufficient_quota"}}"#),
+            LlmError::Api("Rate limit reached for requests".into()),
+        ] {
+            assert!(spent.out_of_quota(), "{spent}");
+        }
+        for other in [
+            status(400, "context length exceeded"),
+            status(401, "insufficient_quota"),
+            status(404, "no such model"),
+            status(500, "quota service down"),
+            LlmError::Api("the model crashed".into()),
+            LlmError::MissingApiKey("X_API_KEY".into()),
+        ] {
+            assert!(!other.out_of_quota(), "{other}");
+        }
     }
 
     #[test]
@@ -498,6 +548,7 @@ mod tests {
             api_key_env: Some("BROK_AGENT_TEST_SURELY_UNSET_KEY".into()),
             temperature: None,
             max_tokens: None,
+            max_input_tokens: None,
         };
         let err = LlmClient::new(&provider).unwrap_err();
         assert!(err.to_string().contains("BROK_AGENT_TEST_SURELY_UNSET_KEY"));
