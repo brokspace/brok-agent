@@ -36,7 +36,8 @@ cargo install brok-agent                 # Cargo; put it on PATH or next to `bro
 ```
 
 The [getting started guide](https://github.com/brokspace/brok/blob/main/docs/getting-started.md#1-install-brok)
-shows how to add the APT repository. Then, in your project:
+shows how to add the APT repository. Release files from 0.6.0 on carry a build provenance attestation, checked
+with `gh attestation verify <file> --repo brokspace/brok-agent`. Then, in your project:
 
 ```sh
 brok init                  # finds the agent and installs it into .brokspace/shards/
@@ -102,7 +103,7 @@ event only makes the agent run its usual scan.
 ### When a hosted model runs out
 
 `llm.fallback` names a provider **on this machine** that answers when another one refuses because of a quota
-or rate limit. It is off unless set, and it needs a brok that knows the key.
+or rate limit. It is off unless set, and needs brok 0.17 or newer.
 
 ```yaml
 llm:
