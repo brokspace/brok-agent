@@ -17,7 +17,8 @@ use crate::context::{Limit, MESSAGE_OVERHEAD_TOKENS, TokenUsage, deduplicate, es
 use crate::guardrails::{redact_secrets, validate_prompt};
 use crate::llm::{LlmClient, LlmError, Message, explain};
 use crate::orchestrate::routing::{Explicit, Role, Task, route};
-use crate::settings::{AgentSettings, LlmConfig, LlmProvider};
+use crate::orchestrate::workflow::{self, Run};
+use crate::settings::{AgentSettings, LlmConfig, LlmProvider, Workflow};
 
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -144,6 +145,22 @@ pub async fn refuse_busy(client: BrokClient, request: Event) {
     }
 }
 
+/// How the question is answered: what it asks for, else the setting. Only with
+/// orchestration on; asking for a workflow while it is off is an error, not a
+/// silent single answer.
+fn chosen_workflow(settings: &AgentSettings, ask: &AskRequest) -> anyhow::Result<Workflow> {
+    let orchestration = &settings.orchestration;
+    match ask.workflow.as_deref() {
+        Some(name) if !orchestration.enabled => anyhow::bail!(
+            "the workflow `{name}` was asked for, but orchestration is off: set \
+             shards.brok-agent.settings.orchestration.enabled to true"
+        ),
+        Some(name) => Ok(Workflow::from_name(name)?),
+        None if orchestration.enabled => Ok(orchestration.workflow),
+        None => Ok(Workflow::Single),
+    }
+}
+
 /// The provider that answers: with orchestration on, the one routing picks
 /// (and logs why); otherwise the requested one, else `llm.default`, as before.
 fn choose_provider<'a>(
@@ -178,6 +195,7 @@ async fn answer(
 ) -> anyhow::Result<AskDone> {
     let ask: AskRequest = request.decode().context("malformed agent:ask payload")?;
     validate_prompt(&ask.prompt)?;
+    let workflow = chosen_workflow(settings, &ask)?;
     let (provider_name, provider) = choose_provider(settings, llm, &ask)?;
     let primary = Target { name: provider_name, provider, settings: tuned(settings, provider, false) };
 
@@ -216,13 +234,18 @@ async fn answer(
         provider,
         settings: tuned(settings, provider, true),
     });
-    let mut answer = open_with_fallback(primary, fallback, &system, &ask, &hits).await?;
+    let mut answer = if workflow != Workflow::Single {
+        let run = Run { llm, settings, ask: &ask, hits: &hits, system: &system, workflow };
+        workflow::run(&run).await?
+    } else {
+        open_with_fallback(primary, fallback, &system, &ask, &hits).await?
+    };
     let mut delta = answer.first.take();
     while let Some(text) = delta {
         client.reply(request, &AskChunk { text: text? }).await?;
         delta = answer.rest.next().await;
     }
-    Ok(AskDone { provider: answer.provider, model: answer.model, sources: answer.sources })
+    Ok(AskDone { provider: answer.provider, model: answer.model, sources: answer.sources, steps: answer.steps })
 }
 
 /// Tokens a fallback model is given when nothing says how much it takes:
@@ -230,15 +253,15 @@ async fn answer(
 const FALLBACK_INPUT_TOKENS: usize = 6_000;
 
 /// A provider to ask, and the settings its prompt is built with.
-struct Target<'a> {
-    name: &'a str,
-    provider: &'a LlmProvider,
-    settings: AgentSettings,
+pub(crate) struct Target<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) provider: &'a LlmProvider,
+    pub(crate) settings: AgentSettings,
 }
 
 /// The settings with the token budget of this provider: the smaller of the
 /// provider's and the configured one. A fallback always has a budget.
-fn tuned(settings: &AgentSettings, provider: &LlmProvider, fallback: bool) -> AgentSettings {
+pub(crate) fn tuned(settings: &AgentSettings, provider: &LlmProvider, fallback: bool) -> AgentSettings {
     let mut settings = settings.clone();
     let configured = settings.context.max_input_tokens;
     settings.context.max_input_tokens = match (provider.max_input_tokens, configured) {
@@ -252,15 +275,25 @@ fn tuned(settings: &AgentSettings, provider: &LlmProvider, fallback: bool) -> Ag
     settings
 }
 
-type Deltas = Pin<Box<dyn Stream<Item = Result<String, LlmError>> + Send>>;
+pub(crate) type Deltas = Pin<Box<dyn Stream<Item = Result<String, LlmError>> + Send>>;
 
 /// An answer that has started.
-struct Opened {
-    provider: String,
-    model: String,
-    sources: Vec<SourceRef>,
-    first: Option<Result<String, LlmError>>,
-    rest: Deltas,
+pub(crate) struct Opened {
+    pub(crate) provider: String,
+    pub(crate) model: String,
+    pub(crate) sources: Vec<SourceRef>,
+    pub(crate) first: Option<Result<String, LlmError>>,
+    pub(crate) rest: Deltas,
+    /// The model calls of a workflow; empty for a single answer.
+    pub(crate) steps: Vec<RunStep>,
+}
+
+/// A prompt ready to send to one provider.
+pub(crate) struct Prepared {
+    pub(crate) name: String,
+    pub(crate) client: LlmClient,
+    pub(crate) messages: Vec<Message>,
+    pub(crate) sources: Vec<SourceRef>,
 }
 
 /// Asks `primary`; when it is out of quota or rate limited before answering,
@@ -293,6 +326,16 @@ async fn open_with_fallback(
 /// Builds the prompt for `target`, sends it and waits for the answer to
 /// start, so that a refusal can still be answered by another model.
 async fn open(target: &Target<'_>, system: &str, ask: &AskRequest, hits: &[SearchHit]) -> Result<Opened, LlmError> {
+    start(prepare(target, system, ask, hits)?).await
+}
+
+/// Fits the prompt to what `target` takes.
+pub(crate) fn prepare(
+    target: &Target<'_>,
+    system: &str,
+    ask: &AskRequest,
+    hits: &[SearchHit],
+) -> Result<Prepared, LlmError> {
     let settings = &target.settings;
     let mut provider = target.provider.clone();
     if settings.context.max_input_tokens.is_some() && provider.max_tokens.is_none() {
@@ -321,17 +364,23 @@ async fn open(target: &Target<'_>, system: &str, ask: &AskRequest, hits: &[Searc
     let mut messages = vec![Message::system(system)];
     messages.extend(history);
     messages.push(Message::user(user_message(&ask.prompt, &context.text)));
-    let mut rest: Deltas = Box::pin(model.stream(&messages).await?);
+    Ok(Prepared { name: target.name.to_owned(), client: model, messages, sources: context.sources })
+}
+
+/// Sends a prepared prompt and waits for the answer to start.
+pub(crate) async fn start(prepared: Prepared) -> Result<Opened, LlmError> {
+    let mut rest: Deltas = Box::pin(prepared.client.stream(&prepared.messages).await?);
     let first = match rest.next().await {
         Some(Err(error)) if error.out_of_quota() => return Err(error),
         first => first,
     };
     Ok(Opened {
-        provider: target.name.to_owned(),
-        model: model.model().to_owned(),
-        sources: context.sources,
+        provider: prepared.name,
+        model: prepared.client.model().to_owned(),
+        sources: prepared.sources,
         first,
         rest,
+        steps: Vec::new(),
     })
 }
 
@@ -522,7 +571,7 @@ fn system_prompt(base: &str, skill: Option<&SkillInvocation>) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn turn(role: ChatRole, content: &str) -> ChatTurn {
@@ -693,7 +742,14 @@ mod tests {
     }
 
     fn ask(prompt: &str) -> AskRequest {
-        AskRequest { prompt: prompt.into(), provider: None, context_chunks: None, skill: None, history: Vec::new() }
+        AskRequest {
+            prompt: prompt.into(),
+            provider: None,
+            context_chunks: None,
+            skill: None,
+            history: Vec::new(),
+            workflow: None,
+        }
     }
 
     fn token_settings(max: usize) -> AgentSettings {
@@ -703,7 +759,7 @@ mod tests {
     }
 
     /// A model server that gives one fixed response and keeps what it got.
-    async fn model_server(response: String) -> (LlmProvider, Arc<std::sync::Mutex<String>>) {
+    pub(crate) async fn model_server(response: String) -> (LlmProvider, Arc<std::sync::Mutex<String>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let provider = LlmProvider {
@@ -741,11 +797,11 @@ mod tests {
         (provider, seen)
     }
 
-    fn reply(status: &str, body: &str) -> String {
+    pub(crate) fn reply(status: &str, body: &str) -> String {
         format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
     }
 
-    fn streamed(data: &str) -> String {
+    pub(crate) fn streamed(data: &str) -> String {
         reply("200 OK", &format!("data: {data}\n\ndata: [DONE]\n\n"))
     }
 
@@ -1055,5 +1111,23 @@ mod tests {
             // decisions of exchanges 15 and 19), however long the answers are.
             assert!(results.iter().all(|r| r.2 == CLIENT_TURNS && r.3 == 2), "{results:?}");
         }
+    }
+
+    #[test]
+    fn a_request_may_name_the_workflow_only_when_orchestration_is_on() {
+        let mut settings = AgentSettings::default();
+        let mut request = ask("q");
+        assert_eq!(chosen_workflow(&settings, &request).unwrap(), Workflow::Single);
+        request.workflow = Some("panel".into());
+        let off = chosen_workflow(&settings, &request).unwrap_err().to_string();
+        assert!(off.contains("orchestration is off"), "{off}");
+
+        settings.orchestration.enabled = true;
+        settings.orchestration.workflow = Workflow::Review;
+        assert_eq!(chosen_workflow(&settings, &request).unwrap(), Workflow::Panel, "the request wins");
+        request.workflow = None;
+        assert_eq!(chosen_workflow(&settings, &request).unwrap(), Workflow::Review, "else the setting");
+        request.workflow = Some("dag".into());
+        assert!(chosen_workflow(&settings, &request).unwrap_err().to_string().contains("single, review or panel"));
     }
 }

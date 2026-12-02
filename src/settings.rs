@@ -50,6 +50,10 @@ pub struct AgentSettings {
     /// In a Meta Workspace, also retrieve context from the member
     /// repositories (their hits are cited as `member:path`).
     pub search_members: bool,
+    /// In a Meta Workspace, also report the changes made inside the member
+    /// repositories that have a folder on this machine, as `file:changed`
+    /// with the member's id. Off by default: it watches more folders.
+    pub watch_members: bool,
     /// Upper bound of context characters sent to the model.
     pub max_context_chars: usize,
     /// Token budget of the prompt (see [`ContextSettings`]).
@@ -71,6 +75,7 @@ impl Default for AgentSettings {
             reconcile_interval_secs: 300,
             context_chunks: 8,
             search_members: true,
+            watch_members: false,
             max_context_chars: 24_000,
             context: ContextSettings::default(),
             review: ReviewSettings::default(),
@@ -82,15 +87,64 @@ impl Default for AgentSettings {
 
 /// Model orchestration. Off by default: a request then takes the single-model
 /// path as before.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OrchestrationSettings {
     /// Whether requests are routed by role.
     pub enabled: bool,
+    /// How a question is answered: one model (`single`), a draft that a
+    /// second model reviews (`review`), or several models whose answers a
+    /// last one merges (`panel`).
+    pub workflow: Workflow,
+    /// Models asked at the same time in a `panel`.
+    pub max_parallel: usize,
+    /// Model calls one question may cost, steps included.
+    pub max_model_calls: usize,
+    /// Seconds all the steps before the answer may take.
+    pub timeout_seconds: u64,
     /// Roles that only a provider on this machine may serve.
     pub local_only_roles: Vec<Role>,
     /// Which role serves which kind of task; the first rule that matches wins.
     pub rules: Vec<Rule>,
+}
+
+impl Default for OrchestrationSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            workflow: Workflow::Single,
+            max_parallel: 2,
+            max_model_calls: 4,
+            timeout_seconds: 120,
+            local_only_roles: Vec::new(),
+            rules: Vec::new(),
+        }
+    }
+}
+
+/// The shape of an answer (ADR 0022).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Workflow {
+    /// One model answers.
+    #[default]
+    Single,
+    /// A model drafts, another reviews and writes the final answer.
+    Review,
+    /// Several models answer in parallel, another merges the answers.
+    Panel,
+}
+
+impl Workflow {
+    /// The workflow called `name` (`single`, `review` or `panel`).
+    pub fn from_name(name: &str) -> anyhow::Result<Self> {
+        match name {
+            "single" => Ok(Self::Single),
+            "review" => Ok(Self::Review),
+            "panel" => Ok(Self::Panel),
+            other => anyhow::bail!("unknown workflow `{other}` (use single, review or panel)"),
+        }
+    }
 }
 
 /// Sends a kind of task to a role. Every condition that is set must hold.
@@ -284,6 +338,12 @@ mod tests {
     }
 
     #[test]
+    fn watching_members_is_off_unless_asked_for() {
+        assert!(!AgentSettings::default().watch_members);
+        assert!(AgentSettings::from_value(&json!({ "watch_members": true })).unwrap().watch_members);
+    }
+
+    #[test]
     fn partial_settings_keep_defaults() {
         let s = AgentSettings::from_value(&json!({ "watch_interval_secs": 2, "review": { "enabled": true } })).unwrap();
         assert_eq!(s.watch_interval_secs, 2);
@@ -382,6 +442,15 @@ mod tests {
         .unwrap();
         assert!(on.orchestration.enabled);
         assert_eq!(on.orchestration.rules.len(), 2);
+        assert_eq!(on.orchestration.workflow, Workflow::Single);
+        assert_eq!(
+            (on.orchestration.max_parallel, on.orchestration.max_model_calls, on.orchestration.timeout_seconds),
+            (2, 4, 120)
+        );
+        let panel =
+            AgentSettings::from_value(&json!({ "orchestration": { "workflow": "panel", "max_parallel": 3 } })).unwrap();
+        assert_eq!((panel.orchestration.workflow, panel.orchestration.max_parallel), (Workflow::Panel, 3));
+        assert!(AgentSettings::from_value(&json!({ "orchestration": { "workflow": "dag" } })).is_err());
         for bad in [
             json!({ "orchestration": { "rules": [{ "role": "boss" }] } }),
             json!({ "orchestration": { "local_only_roles": ["boss"] } }),

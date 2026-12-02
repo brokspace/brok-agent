@@ -40,7 +40,7 @@ shows how to add the APT repository. Release files from 0.6.0 on carry a build p
 with `gh attestation verify <file> --repo brokspace/brok-agent`. Then, in your project:
 
 ```sh
-brok init                  # finds the agent and installs it into .brokspace/shards/
+brok init                  # finds the agent and installs it as a shard of the workspace
 ```
 
 `brok init` discovers the agent through `brok-agent --manifest`, which prints
@@ -81,6 +81,7 @@ shards:
 | `reconcile_interval_secs` | `300` | In `auto` mode, how often a full scan recovers from events the OS did not deliver. `0` turns it off. |
 | `context_chunks` | `8` | Chunks retrieved per question (overridable per request). |
 | `search_members` | `true` | In a Meta Workspace, also retrieve context from the member repositories (needs brok 0.7 or newer; hits are cited as `member:path`). With no members, or an older brok, answers use this workspace only. |
+| `watch_members` | `false` | In a Meta Workspace, also report changes made inside the member repositories that have a folder on this machine, as `file:changed` with `member` set to the member id and paths relative to that member (needs brok 0.19 and brok-sdk 0.4 shards to read the field; nothing is written in a member). Members cloned after the agent started are picked up the next time brok starts it. |
 | `max_context_chars` | `24000` | Context budget sent to the model, in characters. Used when `context.max_input_tokens` is unset. |
 | `context.max_input_tokens` | unset | Estimated tokens the whole prompt may use. Turns on token budgeting (below). |
 | `context.reserved_output_tokens` | unset | Sent as `max_tokens` when the provider sets none (token budgeting only). |
@@ -94,6 +95,8 @@ shards:
 | `review.provider` | `llm.default` | Provider used for reviews. |
 | `review.max_file_kb` | `32` | Bytes of each file sent for review. |
 | `orchestration.enabled` | `false` | Chooses the model by role instead of always using `llm.default` (needs brok 0.18 or newer for `llm.roles`; [ADR 0022](https://github.com/brokspace/brok/blob/main/docs/adr/0022-orchestration-boundary.md)). Off: every question takes the single-model path as before. |
+| `orchestration.workflow` | `single` | How a question is answered when orchestration is on. `review`: the `primary` role drafts, the `reviewer` role checks the draft against the same context and writes the final answer (if the review fails you get the draft, marked as not reviewed). `panel`: the `primary`, `planner` and `reviewer` providers (different ones, up to `max_parallel`) answer at once and the `synthesizer` merges their answers, saying where they disagree. Only the last step streams. |
+| `orchestration.max_parallel` / `max_model_calls` / `timeout_seconds` | `2` / `4` / `120` | Models asked at once in a panel, calls one question may cost (a workflow that needs more is refused before the first call), and seconds the steps before the answer may take. |
 | `orchestration.rules` | `[]` | `[{ skill: true, min_chars: 4000, role: reviewer }]`: the first rule whose conditions all hold sends the task to that role (`primary`, `planner`, `reviewer` or `synthesizer`, set in `llm.roles`). An explicit `--provider` always wins. |
 | `orchestration.local_only_roles` | `[]` | Roles that only a provider on this machine (a loopback address) may serve; a rule that would break this is skipped, never overridden. |
 

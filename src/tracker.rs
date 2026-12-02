@@ -371,7 +371,7 @@ mod tests {
 
     #[test]
     fn committed_files_are_merged() {
-        let mut change = FileChanged { changed: vec!["dirty.rs".into()], deleted: vec![] };
+        let mut change = FileChanged { changed: vec!["dirty.rs".into()], ..Default::default() };
         let committed: BTreeSet<String> = ["dirty.rs", "new.rs", "gone.rs"].map(String::from).into();
         merge_committed(&mut change, &committed, |p| p != "gone.rs");
         assert_eq!(change.changed, vec!["dirty.rs", "new.rs"]);
