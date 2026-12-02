@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Changed
+
+- The README and the bug template say where brok 0.19 keeps the agent's files and log (`~/.brokspace/workspaces/<id>/`); the agent itself needs no change, it gets everything from `BROK_ENDPOINT` and the workspace root.
+
 ### Added
 
 - `watch_members` (off by default): changes inside the Meta Workspace members that have a folder here are published as `file:changed` with the member's id, with the same watcher, debounce and ignore rules; nothing is written in a member ([#90](https://github.com/brokspace/brok-agent/issues/90)).
