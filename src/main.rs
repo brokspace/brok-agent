@@ -11,6 +11,7 @@ mod ask;
 mod context;
 mod guardrails;
 mod llm;
+mod orchestrate;
 mod queue;
 mod review;
 mod settings;

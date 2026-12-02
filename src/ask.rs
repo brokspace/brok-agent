@@ -16,6 +16,7 @@ use futures_util::{Stream, StreamExt};
 use crate::context::{Limit, MESSAGE_OVERHEAD_TOKENS, TokenUsage, deduplicate, estimate_tokens, prefer_modified};
 use crate::guardrails::{redact_secrets, validate_prompt};
 use crate::llm::{LlmClient, LlmError, Message, explain};
+use crate::orchestrate::routing::{Explicit, Role, Task, route};
 use crate::settings::{AgentSettings, LlmConfig, LlmProvider};
 
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -143,6 +144,30 @@ pub async fn refuse_busy(client: BrokClient, request: Event) {
     }
 }
 
+/// The provider that answers: with orchestration on, the one routing picks
+/// (and logs why); otherwise the requested one, else `llm.default`, as before.
+fn choose_provider<'a>(
+    settings: &AgentSettings,
+    llm: &'a LlmConfig,
+    ask: &AskRequest,
+) -> anyhow::Result<(&'a str, &'a LlmProvider)> {
+    if !settings.orchestration.enabled {
+        return Ok(llm.resolve(ask.provider.as_deref())?);
+    }
+    let task = Task { skill: ask.skill.is_some(), question_chars: ask.prompt.chars().count() };
+    let explicit = Explicit { provider: ask.provider.as_deref(), role: None };
+    let decision = route(llm, &settings.orchestration, task, explicit, None)?;
+    tracing::info!(
+        provider = decision.provider,
+        model = decision.model,
+        role = decision.role.map(Role::name),
+        source = ?decision.source,
+        reasons = %decision.reasons.join("; "),
+        "routed the question"
+    );
+    Ok(llm.resolve(Some(decision.provider))?)
+}
+
 async fn answer(
     client: &BrokClient,
     request: &Event,
@@ -153,7 +178,7 @@ async fn answer(
 ) -> anyhow::Result<AskDone> {
     let ask: AskRequest = request.decode().context("malformed agent:ask payload")?;
     validate_prompt(&ask.prompt)?;
-    let (provider_name, provider) = llm.resolve(ask.provider.as_deref())?;
+    let (provider_name, provider) = choose_provider(settings, llm, &ask)?;
     let primary = Target { name: provider_name, provider, settings: tuned(settings, provider, false) };
 
     let base = settings.system_prompt.as_deref().unwrap_or(DEFAULT_SYSTEM_PROMPT);

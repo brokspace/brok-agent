@@ -93,6 +93,9 @@ shards:
 | `review.include` / `review.exclude` | `["src/api/**"]` / `["**/*.md"]` | Globs relative to the workspace root (`*` does not cross `/`). |
 | `review.provider` | `llm.default` | Provider used for reviews. |
 | `review.max_file_kb` | `32` | Bytes of each file sent for review. |
+| `orchestration.enabled` | `false` | Chooses the model by role instead of always using `llm.default` (needs brok 0.18 or newer for `llm.roles`; [ADR 0022](https://github.com/brokspace/brok/blob/main/docs/adr/0022-orchestration-boundary.md)). Off: every question takes the single-model path as before. |
+| `orchestration.rules` | `[]` | `[{ skill: true, min_chars: 4000, role: reviewer }]`: the first rule whose conditions all hold sends the task to that role (`primary`, `planner`, `reviewer` or `synthesizer`, set in `llm.roles`). An explicit `--provider` always wins. |
+| `orchestration.local_only_roles` | `[]` | Roles that only a provider on this machine (a loopback address) may serve; a rule that would break this is skipped, never overridden. |
 
 With events, an idle workspace costs no `git` process at all (polling starts about three per repository every
 `watch_interval_secs`). Directories that are ignored by git, hidden build output (`node_modules`, `target`, `dist`,
