@@ -81,6 +81,7 @@ shards:
 | `reconcile_interval_secs` | `300` | In `auto` mode, how often a full scan recovers from events the OS did not deliver. `0` turns it off. |
 | `context_chunks` | `8` | Chunks retrieved per question (overridable per request). |
 | `search_members` | `true` | In a Meta Workspace, also retrieve context from the member repositories (needs brok 0.7 or newer; hits are cited as `member:path`). With no members, or an older brok, answers use this workspace only. |
+| `watch_members` | `false` | In a Meta Workspace, also report changes made inside the member repositories that have a folder on this machine, as `file:changed` with `member` set to the member id and paths relative to that member (needs brok 0.19 and brok-sdk 0.4 shards to read the field; nothing is written in a member). Members cloned after the agent started are picked up the next time brok starts it. |
 | `max_context_chars` | `24000` | Context budget sent to the model, in characters. Used when `context.max_input_tokens` is unset. |
 | `context.max_input_tokens` | unset | Estimated tokens the whole prompt may use. Turns on token budgeting (below). |
 | `context.reserved_output_tokens` | unset | Sent as `max_tokens` when the provider sets none (token budgeting only). |
