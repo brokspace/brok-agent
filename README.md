@@ -94,6 +94,8 @@ shards:
 | `review.provider` | `llm.default` | Provider used for reviews. |
 | `review.max_file_kb` | `32` | Bytes of each file sent for review. |
 | `orchestration.enabled` | `false` | Chooses the model by role instead of always using `llm.default` (needs brok 0.18 or newer for `llm.roles`; [ADR 0022](https://github.com/brokspace/brok/blob/main/docs/adr/0022-orchestration-boundary.md)). Off: every question takes the single-model path as before. |
+| `orchestration.workflow` | `single` | How a question is answered when orchestration is on. `review`: the `primary` role drafts, the `reviewer` role checks the draft against the same context and writes the final answer (if the review fails you get the draft, marked as not reviewed). `panel`: the `primary`, `planner` and `reviewer` providers (different ones, up to `max_parallel`) answer at once and the `synthesizer` merges their answers, saying where they disagree. Only the last step streams. |
+| `orchestration.max_parallel` / `max_model_calls` / `timeout_seconds` | `2` / `4` / `120` | Models asked at once in a panel, calls one question may cost (a workflow that needs more is refused before the first call), and seconds the steps before the answer may take. |
 | `orchestration.rules` | `[]` | `[{ skill: true, min_chars: 4000, role: reviewer }]`: the first rule whose conditions all hold sends the task to that role (`primary`, `planner`, `reviewer` or `synthesizer`, set in `llm.roles`). An explicit `--provider` always wins. |
 | `orchestration.local_only_roles` | `[]` | Roles that only a provider on this machine (a loopback address) may serve; a rule that would break this is skipped, never overridden. |
 

@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Added
 
+- Two bounded model workflows, off by default (`orchestration.workflow: review | panel`): a draft that a second model checks and rewrites, or several models answering at once and one merging their answers. Limits on calls, parallel models and time; a failing step is left out or reported, never hidden ([#52](https://github.com/brokspace/brok-agent/issues/52), [#53](https://github.com/brokspace/brok-agent/issues/53)).
 - Deterministic routing by role, off by default (`orchestration.enabled`): `llm.roles`, rules over the kind of task and local-only roles pick the provider, and the log says why. An explicit `--provider` wins, and a local-only role is never sent to a hosted provider ([#51](https://github.com/brokspace/brok-agent/issues/51)).
 
 ## [0.6.0] - 2026-12-01

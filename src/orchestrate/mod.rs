@@ -4,3 +4,4 @@
 //! only decides; it never runs tools or commands.
 
 pub mod routing;
+pub mod workflow;
