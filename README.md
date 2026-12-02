@@ -40,7 +40,7 @@ shows how to add the APT repository. Release files from 0.6.0 on carry a build p
 with `gh attestation verify <file> --repo brokspace/brok-agent`. Then, in your project:
 
 ```sh
-brok init                  # finds the agent and installs it into .brokspace/shards/
+brok init                  # finds the agent and installs it as a shard of the workspace
 ```
 
 `brok init` discovers the agent through `brok-agent --manifest`, which prints

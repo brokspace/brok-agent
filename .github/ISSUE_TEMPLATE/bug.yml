@@ -37,7 +37,7 @@ body:
     id: what-happened
     attributes:
       label: What happened
-      description: What you ran and what the agent did. The agent's lines in the `brok run` output (or `.brokspace/logs/brok-agent.log`) help a lot.
+      description: What you ran and what the agent did. The agent's lines in the `brok run` output (or the `brok-agent.log` file in `logs/` of the workspace state, `~/.brokspace/workspaces/<id>/` with brok 0.19 or later, `.brokspace/` before) help a lot.
     validations:
       required: true
   - type: textarea
