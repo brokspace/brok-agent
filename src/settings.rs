@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::orchestrate::routing::{Role, Task};
+
 pub use crate::watch::Strategy;
 
 /// Errors raised while reading settings or resolving a provider.
@@ -56,6 +58,8 @@ pub struct AgentSettings {
     pub review: ReviewSettings,
     /// Replaces the default system prompt.
     pub system_prompt: Option<String>,
+    /// Choosing models by role (ADR 0022).
+    pub orchestration: OrchestrationSettings,
 }
 
 impl Default for AgentSettings {
@@ -71,7 +75,43 @@ impl Default for AgentSettings {
             context: ContextSettings::default(),
             review: ReviewSettings::default(),
             system_prompt: None,
+            orchestration: OrchestrationSettings::default(),
         }
+    }
+}
+
+/// Model orchestration. Off by default: a request then takes the single-model
+/// path as before.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OrchestrationSettings {
+    /// Whether requests are routed by role.
+    pub enabled: bool,
+    /// Roles that only a provider on this machine may serve.
+    pub local_only_roles: Vec<Role>,
+    /// Which role serves which kind of task; the first rule that matches wins.
+    pub rules: Vec<Rule>,
+}
+
+/// Sends a kind of task to a role. Every condition that is set must hold.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rule {
+    /// The request runs (or does not run) under a skill.
+    #[serde(default)]
+    pub skill: Option<bool>,
+    /// The question has at least this many characters.
+    #[serde(default)]
+    pub min_chars: Option<usize>,
+    /// The role that serves it.
+    pub role: Role,
+}
+
+impl Rule {
+    /// Whether the task is of this kind.
+    pub fn matches(&self, task: Task) -> bool {
+        self.skill.is_none_or(|skill| skill == task.skill)
+            && self.min_chars.is_none_or(|min| task.question_chars >= min)
     }
 }
 
@@ -160,6 +200,8 @@ pub struct LlmConfig {
     /// Provider on this machine that answers when another one is out of quota
     /// or rate limited. Unset: no switching.
     pub fallback: Option<String>,
+    /// Which provider serves a role (`llm.roles`); unset roles use `default`.
+    pub roles: BTreeMap<String, String>,
 }
 
 /// An OpenAI-compatible chat completions endpoint.
@@ -325,5 +367,35 @@ mod tests {
     fn empty_routing_table() {
         let llm = LlmConfig::from_value(&Value::Null).unwrap();
         assert!(matches!(llm.resolve(None), Err(SettingsError::NoProviders)));
+    }
+
+    #[test]
+    fn orchestration_is_off_unless_asked_for_and_checks_its_names() {
+        assert!(!AgentSettings::default().orchestration.enabled);
+        let on = AgentSettings::from_value(&json!({
+            "orchestration": {
+                "enabled": true,
+                "local_only_roles": ["reviewer"],
+                "rules": [{ "skill": true, "role": "planner" }, { "min_chars": 4000, "role": "primary" }]
+            }
+        }))
+        .unwrap();
+        assert!(on.orchestration.enabled);
+        assert_eq!(on.orchestration.rules.len(), 2);
+        for bad in [
+            json!({ "orchestration": { "rules": [{ "role": "boss" }] } }),
+            json!({ "orchestration": { "local_only_roles": ["boss"] } }),
+            json!({ "orchestration": { "colour": 1 } }),
+        ] {
+            assert!(AgentSettings::from_value(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn llm_roles_are_read_and_optional() {
+        let llm =
+            LlmConfig::from_value(&json!({ "default": "a", "providers": {}, "roles": { "reviewer": "a" } })).unwrap();
+        assert_eq!(llm.roles.get("reviewer").map(String::as_str), Some("a"));
+        assert!(LlmConfig::from_value(&json!({ "default": "a" })).unwrap().roles.is_empty());
     }
 }

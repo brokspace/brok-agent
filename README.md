@@ -36,7 +36,8 @@ cargo install brok-agent                 # Cargo; put it on PATH or next to `bro
 ```
 
 The [getting started guide](https://github.com/brokspace/brok/blob/main/docs/getting-started.md#1-install-brok)
-shows how to add the APT repository. Then, in your project:
+shows how to add the APT repository. Release files from 0.6.0 on carry a build provenance attestation, checked
+with `gh attestation verify <file> --repo brokspace/brok-agent`. Then, in your project:
 
 ```sh
 brok init                  # finds the agent and installs it into .brokspace/shards/
@@ -92,6 +93,9 @@ shards:
 | `review.include` / `review.exclude` | `["src/api/**"]` / `["**/*.md"]` | Globs relative to the workspace root (`*` does not cross `/`). |
 | `review.provider` | `llm.default` | Provider used for reviews. |
 | `review.max_file_kb` | `32` | Bytes of each file sent for review. |
+| `orchestration.enabled` | `false` | Chooses the model by role instead of always using `llm.default` (needs brok 0.18 or newer for `llm.roles`; [ADR 0022](https://github.com/brokspace/brok/blob/main/docs/adr/0022-orchestration-boundary.md)). Off: every question takes the single-model path as before. |
+| `orchestration.rules` | `[]` | `[{ skill: true, min_chars: 4000, role: reviewer }]`: the first rule whose conditions all hold sends the task to that role (`primary`, `planner`, `reviewer` or `synthesizer`, set in `llm.roles`). An explicit `--provider` always wins. |
+| `orchestration.local_only_roles` | `[]` | Roles that only a provider on this machine (a loopback address) may serve; a rule that would break this is skipped, never overridden. |
 
 With events, an idle workspace costs no `git` process at all (polling starts about three per repository every
 `watch_interval_secs`). Directories that are ignored by git, hidden build output (`node_modules`, `target`, `dist`,
@@ -102,7 +106,7 @@ event only makes the agent run its usual scan.
 ### When a hosted model runs out
 
 `llm.fallback` names a provider **on this machine** that answers when another one refuses because of a quota
-or rate limit. It is off unless set, and it needs a brok that knows the key.
+or rate limit. It is off unless set, and needs brok 0.17 or newer.
 
 ```yaml
 llm:
