@@ -96,10 +96,32 @@ async fn run() -> anyhow::Result<()> {
     let tracking = tokio::spawn(track(
         client.clone(),
         context.workspace_root.clone(),
+        None,
         Arc::clone(&settings),
         reviewer,
         Arc::clone(&dirty),
     ));
+    // Members of a Meta Workspace that have a folder on this machine. Nothing is
+    // written in them, and they get no review: only their changes are reported.
+    let member_tracking: Vec<_> = if settings.watch_members {
+        context
+            .members
+            .iter()
+            .map(|member| {
+                tracing::info!(member = %member.id, root = %member.root.display(), "watching a Meta Workspace member");
+                tokio::spawn(track(
+                    client.clone(),
+                    member.root.clone(),
+                    Some(member.id.clone()),
+                    Arc::clone(&settings),
+                    None,
+                    ask::Dirty::default(),
+                ))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let asks = AskQueue::default();
     let mut pending = Pending::default();
     tracing::info!(workspace = %context.workspace_root.display(), "brok-agent ready");
@@ -139,6 +161,7 @@ async fn run() -> anyhow::Result<()> {
         }
     }
     tracking.abort();
+    member_tracking.iter().for_each(tokio::task::JoinHandle::abort);
     Ok(())
 }
 
@@ -196,6 +219,7 @@ async fn start_trigger(root: &Path, settings: &AgentSettings) -> Trigger {
 async fn track(
     client: BrokClient,
     root: PathBuf,
+    member: Option<String>,
     settings: Arc<AgentSettings>,
     reviewer: Option<Reviewer>,
     dirty: ask::Dirty,
@@ -245,7 +269,7 @@ async fn track(
             }
         }
         first = false;
-        let change = match tracker.poll().await {
+        let mut change = match tracker.poll().await {
             Ok(change) => {
                 last_error = None;
                 change
@@ -275,7 +299,13 @@ async fn track(
         if let Some(reviewer) = &reviewer {
             reviewer.review_all(&client, &change.changed).await;
         }
-        tracing::info!(changed = change.changed.len(), deleted = change.deleted.len(), "workspace changed");
+        change.member.clone_from(&member);
+        tracing::info!(
+            changed = change.changed.len(),
+            deleted = change.deleted.len(),
+            member = member.as_deref(),
+            "workspace changed"
+        );
         if let Err(e) = client.emit(&change).await {
             tracing::warn!(error = %e, "cannot publish file:changed");
             if matches!(e, ClientError::Closed) {

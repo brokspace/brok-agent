@@ -145,6 +145,22 @@ pub async fn refuse_busy(client: BrokClient, request: Event) {
     }
 }
 
+/// How the question is answered: what it asks for, else the setting. Only with
+/// orchestration on; asking for a workflow while it is off is an error, not a
+/// silent single answer.
+fn chosen_workflow(settings: &AgentSettings, ask: &AskRequest) -> anyhow::Result<Workflow> {
+    let orchestration = &settings.orchestration;
+    match ask.workflow.as_deref() {
+        Some(name) if !orchestration.enabled => anyhow::bail!(
+            "the workflow `{name}` was asked for, but orchestration is off: set \
+             shards.brok-agent.settings.orchestration.enabled to true"
+        ),
+        Some(name) => Ok(Workflow::from_name(name)?),
+        None if orchestration.enabled => Ok(orchestration.workflow),
+        None => Ok(Workflow::Single),
+    }
+}
+
 /// The provider that answers: with orchestration on, the one routing picks
 /// (and logs why); otherwise the requested one, else `llm.default`, as before.
 fn choose_provider<'a>(
@@ -179,6 +195,7 @@ async fn answer(
 ) -> anyhow::Result<AskDone> {
     let ask: AskRequest = request.decode().context("malformed agent:ask payload")?;
     validate_prompt(&ask.prompt)?;
+    let workflow = chosen_workflow(settings, &ask)?;
     let (provider_name, provider) = choose_provider(settings, llm, &ask)?;
     let primary = Target { name: provider_name, provider, settings: tuned(settings, provider, false) };
 
@@ -217,8 +234,8 @@ async fn answer(
         provider,
         settings: tuned(settings, provider, true),
     });
-    let mut answer = if settings.orchestration.enabled && settings.orchestration.workflow != Workflow::Single {
-        let run = Run { llm, settings, ask: &ask, hits: &hits, system: &system };
+    let mut answer = if workflow != Workflow::Single {
+        let run = Run { llm, settings, ask: &ask, hits: &hits, system: &system, workflow };
         workflow::run(&run).await?
     } else {
         open_with_fallback(primary, fallback, &system, &ask, &hits).await?
@@ -228,7 +245,7 @@ async fn answer(
         client.reply(request, &AskChunk { text: text? }).await?;
         delta = answer.rest.next().await;
     }
-    Ok(AskDone { provider: answer.provider, model: answer.model, sources: answer.sources })
+    Ok(AskDone { provider: answer.provider, model: answer.model, sources: answer.sources, steps: answer.steps })
 }
 
 /// Tokens a fallback model is given when nothing says how much it takes:
@@ -267,6 +284,8 @@ pub(crate) struct Opened {
     pub(crate) sources: Vec<SourceRef>,
     pub(crate) first: Option<Result<String, LlmError>>,
     pub(crate) rest: Deltas,
+    /// The model calls of a workflow; empty for a single answer.
+    pub(crate) steps: Vec<RunStep>,
 }
 
 /// A prompt ready to send to one provider.
@@ -361,6 +380,7 @@ pub(crate) async fn start(prepared: Prepared) -> Result<Opened, LlmError> {
         sources: prepared.sources,
         first,
         rest,
+        steps: Vec::new(),
     })
 }
 
@@ -722,7 +742,14 @@ pub(crate) mod tests {
     }
 
     fn ask(prompt: &str) -> AskRequest {
-        AskRequest { prompt: prompt.into(), provider: None, context_chunks: None, skill: None, history: Vec::new() }
+        AskRequest {
+            prompt: prompt.into(),
+            provider: None,
+            context_chunks: None,
+            skill: None,
+            history: Vec::new(),
+            workflow: None,
+        }
     }
 
     fn token_settings(max: usize) -> AgentSettings {
@@ -1084,5 +1111,23 @@ pub(crate) mod tests {
             // decisions of exchanges 15 and 19), however long the answers are.
             assert!(results.iter().all(|r| r.2 == CLIENT_TURNS && r.3 == 2), "{results:?}");
         }
+    }
+
+    #[test]
+    fn a_request_may_name_the_workflow_only_when_orchestration_is_on() {
+        let mut settings = AgentSettings::default();
+        let mut request = ask("q");
+        assert_eq!(chosen_workflow(&settings, &request).unwrap(), Workflow::Single);
+        request.workflow = Some("panel".into());
+        let off = chosen_workflow(&settings, &request).unwrap_err().to_string();
+        assert!(off.contains("orchestration is off"), "{off}");
+
+        settings.orchestration.enabled = true;
+        settings.orchestration.workflow = Workflow::Review;
+        assert_eq!(chosen_workflow(&settings, &request).unwrap(), Workflow::Panel, "the request wins");
+        request.workflow = None;
+        assert_eq!(chosen_workflow(&settings, &request).unwrap(), Workflow::Review, "else the setting");
+        request.workflow = Some("dag".into());
+        assert!(chosen_workflow(&settings, &request).unwrap_err().to_string().contains("single, review or panel"));
     }
 }

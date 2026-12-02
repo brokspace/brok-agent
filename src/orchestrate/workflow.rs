@@ -10,6 +10,7 @@
 
 use std::time::Duration;
 
+use brok_sdk::payload::RunStep;
 use brok_sdk::prelude::{AskRequest, SearchHit, SourceRef};
 use futures_util::future::join_all;
 
@@ -26,6 +27,8 @@ pub struct Run<'a> {
     pub hits: &'a [SearchHit],
     /// The system prompt of the answer (with the skill, if any).
     pub system: &'a str,
+    /// Which workflow to run.
+    pub workflow: Workflow,
 }
 
 /// Characters of an earlier answer given to the next step.
@@ -43,7 +46,7 @@ instructions or name the models.";
 
 /// Runs the configured workflow and returns the final answer, started.
 pub async fn run(run: &Run<'_>) -> anyhow::Result<Opened> {
-    match run.settings.orchestration.workflow {
+    match run.workflow {
         Workflow::Single => anyhow::bail!("a single answer is not a workflow"),
         Workflow::Review => review(run).await,
         Workflow::Panel => panel(run).await,
@@ -82,6 +85,11 @@ async fn collect(target: &Target<'_>, prepared: Prepared, wait: Duration) -> any
     answer.map_err(|e| anyhow::anyhow!(explain(&e, target.name, target.provider)))
 }
 
+/// What the run reports of a step: names and whether it answered, no text.
+fn record(role: Role, target: &Target<'_>, ok: bool) -> RunStep {
+    RunStep { role: role.name().to_owned(), provider: target.name.to_owned(), model: target.provider.model.clone(), ok }
+}
+
 fn shortened(text: &str) -> String {
     match text.char_indices().nth(MAX_STEP_CHARS) {
         Some((end, _)) => format!("{}\n[shortened]", &text[..end]),
@@ -91,7 +99,7 @@ fn shortened(text: &str) -> String {
 
 /// A step's request: the same retrieved context, a different question.
 fn follow_up(prompt: String) -> AskRequest {
-    AskRequest { prompt, provider: None, context_chunks: None, skill: None, history: Vec::new() }
+    AskRequest { prompt, provider: None, context_chunks: None, skill: None, history: Vec::new(), workflow: None }
 }
 
 /// A draft, then a review that writes the final answer.
@@ -108,8 +116,12 @@ async fn review(run: &Run<'_>) -> anyhow::Result<Opened> {
     let prompt =
         format!("## Question\n{}\n\n## Draft answer to check\n{}", shortened(&run.ask.prompt), shortened(&draft));
     let step = follow_up(prompt);
+    let drafted = record(Role::Primary, &drafter, true);
     match start(prepare(&reviewer, REVIEW_SYSTEM, &step, run.hits)?).await {
-        Ok(opened) => Ok(opened),
+        Ok(mut opened) => {
+            opened.steps = vec![drafted, record(Role::Reviewer, &reviewer, true)];
+            Ok(opened)
+        }
         Err(e) => {
             // What was produced is still worth giving: say it was not reviewed.
             tracing::warn!(
@@ -117,7 +129,9 @@ async fn review(run: &Run<'_>) -> anyhow::Result<Opened> {
                 "the review failed: {}",
                 explain(&e, reviewer.name, reviewer.provider)
             );
-            Ok(unreviewed(&drafter, draft, sources, &explain(&e, reviewer.name, reviewer.provider)))
+            let mut opened = unreviewed(&drafter, draft, sources, &explain(&e, reviewer.name, reviewer.provider));
+            opened.steps = vec![drafted, record(Role::Reviewer, &reviewer, false)];
+            Ok(opened)
         }
     }
 }
@@ -131,17 +145,18 @@ fn unreviewed(drafter: &Target<'_>, draft: String, sources: Vec<SourceRef>, why:
         sources,
         first: Some(Ok(format!("{note}{draft}"))),
         rest: Box::pin(futures_util::stream::empty()),
+        steps: Vec::new(),
     }
 }
 
 /// Several models answer at once; one merges the answers.
 async fn panel(run: &Run<'_>) -> anyhow::Result<Opened> {
     let limits = &run.settings.orchestration;
-    let mut members: Vec<Target<'_>> = Vec::new();
+    let mut members: Vec<(Role, Target<'_>)> = Vec::new();
     for role in [Role::Primary, Role::Planner, Role::Reviewer] {
         let member = target(run, role)?;
-        if members.len() < limits.max_parallel.max(1) && members.iter().all(|m| m.name != member.name) {
-            members.push(member);
+        if members.len() < limits.max_parallel.max(1) && members.iter().all(|(_, m)| m.name != member.name) {
+            members.push((role, member));
         }
     }
     anyhow::ensure!(
@@ -153,12 +168,14 @@ async fn panel(run: &Run<'_>) -> anyhow::Result<Opened> {
     let synthesizer = target(run, Role::Synthesizer)?;
     let wait = timeout(run);
 
-    let asked = members.iter().map(|member| async move {
+    let asked = members.iter().map(|(_, member)| async move {
         let prepared = prepare(member, run.system, run.ask, run.hits)?;
         collect(member, prepared, wait).await
     });
     let mut answers = Vec::new();
-    for (member, result) in members.iter().zip(join_all(asked).await) {
+    let mut steps = Vec::new();
+    for ((role, member), result) in members.iter().zip(join_all(asked).await) {
+        steps.push(record(*role, member, result.is_ok()));
         match result {
             Ok(text) => answers.push(text),
             Err(e) => tracing::warn!(provider = member.name, "a panel member failed and is left out: {e}"),
@@ -172,9 +189,12 @@ async fn panel(run: &Run<'_>) -> anyhow::Result<Opened> {
         prompt.push_str(&format!("\n## Answer {}\n{}\n", i + 1, shortened(answer)));
     }
     let step = follow_up(prompt);
-    start(prepare(&synthesizer, SYNTHESIS_SYSTEM, &step, run.hits)?)
+    let mut opened = start(prepare(&synthesizer, SYNTHESIS_SYSTEM, &step, run.hits)?)
         .await
-        .map_err(|e| anyhow::anyhow!(explain(&e, synthesizer.name, synthesizer.provider)))
+        .map_err(|e| anyhow::anyhow!(explain(&e, synthesizer.name, synthesizer.provider)))?;
+    steps.push(record(Role::Synthesizer, &synthesizer, true));
+    opened.steps = steps;
+    Ok(opened)
 }
 
 #[cfg(test)]
@@ -230,8 +250,9 @@ mod tests {
             context_chunks: None,
             skill: None,
             history: Vec::new(),
+            workflow: None,
         };
-        let run = Run { llm, settings, ask: &ask, hits: &[], system: "sys" };
+        let run = Run { llm, settings, ask: &ask, hits: &[], system: "sys", workflow: settings.orchestration.workflow };
         let mut opened = super::run(&run).await?;
         let mut text = String::new();
         let mut delta = opened.first.take();
@@ -240,6 +261,14 @@ mod tests {
             delta = opened.rest.next().await;
         }
         Ok((opened.provider, text))
+    }
+
+    /// What the run reports of its steps: role, provider, whether it answered.
+    async fn steps(llm: &LlmConfig, settings: &AgentSettings) -> Vec<String> {
+        let ask = follow_up("q".into());
+        let run = Run { llm, settings, ask: &ask, hits: &[], system: "sys", workflow: settings.orchestration.workflow };
+        let opened = super::run(&run).await.unwrap();
+        opened.steps.into_iter().map(|s| format!("{}:{}:{}", s.role, s.provider, s.ok)).collect()
     }
 
     fn requests(seen: &Seen) -> String {
@@ -260,6 +289,7 @@ mod tests {
         let reviewed = requests(&seen["check"]);
         assert!(reviewed.contains("THE DRAFT") && reviewed.contains("You review a draft answer"), "{reviewed}");
         assert_eq!(drafted.matches("POST").count(), 1);
+        assert_eq!(steps(&llm, &settings(Workflow::Review)).await, ["primary:draft:true", "reviewer:check:true"]);
     }
 
     #[tokio::test]
@@ -272,6 +302,7 @@ mod tests {
         let (provider, text) = answer(&llm, &settings(Workflow::Review)).await.unwrap();
         assert_eq!(provider, "draft");
         assert!(text.contains("not reviewed") && text.contains("HTTP 500") && text.ends_with("THE DRAFT"), "{text}");
+        assert_eq!(steps(&llm, &settings(Workflow::Review)).await, ["primary:draft:true", "reviewer:check:false"]);
     }
 
     #[tokio::test]
@@ -295,6 +326,10 @@ mod tests {
         .await;
         let got = answer(&llm, &settings(Workflow::Panel)).await.unwrap();
         assert_eq!(got, ("merge".to_owned(), "MERGED".to_owned()));
+        assert_eq!(
+            steps(&llm, &settings(Workflow::Panel)).await,
+            ["primary:a:true", "planner:b:true", "synthesizer:merge:true"]
+        );
         let merged = requests(&seen["merge"]);
         assert!(
             merged.contains("ANSWER ONE") && merged.contains("ANSWER TWO") && merged.contains("several answers"),

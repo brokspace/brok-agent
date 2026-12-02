@@ -50,6 +50,10 @@ pub struct AgentSettings {
     /// In a Meta Workspace, also retrieve context from the member
     /// repositories (their hits are cited as `member:path`).
     pub search_members: bool,
+    /// In a Meta Workspace, also report the changes made inside the member
+    /// repositories that have a folder on this machine, as `file:changed`
+    /// with the member's id. Off by default: it watches more folders.
+    pub watch_members: bool,
     /// Upper bound of context characters sent to the model.
     pub max_context_chars: usize,
     /// Token budget of the prompt (see [`ContextSettings`]).
@@ -71,6 +75,7 @@ impl Default for AgentSettings {
             reconcile_interval_secs: 300,
             context_chunks: 8,
             search_members: true,
+            watch_members: false,
             max_context_chars: 24_000,
             context: ContextSettings::default(),
             review: ReviewSettings::default(),
@@ -128,6 +133,18 @@ pub enum Workflow {
     Review,
     /// Several models answer in parallel, another merges the answers.
     Panel,
+}
+
+impl Workflow {
+    /// The workflow called `name` (`single`, `review` or `panel`).
+    pub fn from_name(name: &str) -> anyhow::Result<Self> {
+        match name {
+            "single" => Ok(Self::Single),
+            "review" => Ok(Self::Review),
+            "panel" => Ok(Self::Panel),
+            other => anyhow::bail!("unknown workflow `{other}` (use single, review or panel)"),
+        }
+    }
 }
 
 /// Sends a kind of task to a role. Every condition that is set must hold.
@@ -318,6 +335,12 @@ mod tests {
     #[test]
     fn null_settings_are_defaults() {
         assert_eq!(AgentSettings::from_value(&Value::Null).unwrap(), AgentSettings::default());
+    }
+
+    #[test]
+    fn watching_members_is_off_unless_asked_for() {
+        assert!(!AgentSettings::default().watch_members);
+        assert!(AgentSettings::from_value(&json!({ "watch_members": true })).unwrap().watch_members);
     }
 
     #[test]
