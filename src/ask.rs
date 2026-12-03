@@ -16,7 +16,8 @@ use futures_util::{Stream, StreamExt};
 use crate::context::{Limit, MESSAGE_OVERHEAD_TOKENS, TokenUsage, deduplicate, estimate_tokens, prefer_modified};
 use crate::guardrails::{redact_secrets, validate_prompt};
 use crate::llm::{LlmClient, LlmError, Message, explain};
-use crate::orchestrate::routing::{Explicit, Role, Task, route};
+use crate::orchestrate::classifier::Service;
+use crate::orchestrate::routing::{Explicit, Recommendation, Role, Task, route};
 use crate::orchestrate::workflow::{self, Run};
 use crate::settings::{AgentSettings, LlmConfig, LlmProvider, Workflow};
 
@@ -123,8 +124,9 @@ pub async fn handle(
     llm: Arc<LlmConfig>,
     members: bool,
     dirty: Dirty,
+    classifier: Classifier,
 ) {
-    let outcome = answer(&client, &request, &settings, &llm, members, &dirty).await;
+    let outcome = answer(&client, &request, &settings, &llm, members, &dirty, &classifier).await;
     let sent = match outcome {
         Ok(done) => client.reply(&request, &done).await,
         Err(e) => {
@@ -161,19 +163,50 @@ fn chosen_workflow(settings: &AgentSettings, ask: &AskRequest) -> anyhow::Result
     }
 }
 
+/// The task classifier, filled once its model is loaded.
+pub type Classifier = std::sync::Arc<tokio::sync::OnceCell<Service>>;
+
+/// What the local classifier suggests for this question, when it is on, loaded
+/// and nobody named a provider. Only the question is given to it, and only
+/// names and numbers are logged.
+async fn recommend(
+    settings: &AgentSettings,
+    llm: &LlmConfig,
+    ask: &AskRequest,
+    classifier: &Classifier,
+) -> Option<Recommendation> {
+    let orchestration = &settings.orchestration;
+    if !orchestration.enabled || !orchestration.classifier.enabled || ask.provider.is_some() {
+        return None;
+    }
+    let got = classifier.get()?.classify(&ask.prompt, &orchestration.classifier, llm).await;
+    tracing::info!(
+        category = ?got.task_category,
+        complexity = ?got.complexity,
+        workflow = ?got.recommended_workflow,
+        role = got.recommended_role.map(Role::name),
+        confidence = got.confidence,
+        version = got.classifier_version,
+        fallback = %got.fallback.as_ref().map(ToString::to_string).unwrap_or_default(),
+        "classified the question"
+    );
+    got.recommendation()
+}
+
 /// The provider that answers: with orchestration on, the one routing picks
 /// (and logs why); otherwise the requested one, else `llm.default`, as before.
 fn choose_provider<'a>(
     settings: &AgentSettings,
     llm: &'a LlmConfig,
     ask: &AskRequest,
+    recommendation: Option<Recommendation>,
 ) -> anyhow::Result<(&'a str, &'a LlmProvider)> {
     if !settings.orchestration.enabled {
         return Ok(llm.resolve(ask.provider.as_deref())?);
     }
     let task = Task { skill: ask.skill.is_some(), question_chars: ask.prompt.chars().count() };
     let explicit = Explicit { provider: ask.provider.as_deref(), role: None };
-    let decision = route(llm, &settings.orchestration, task, explicit, None)?;
+    let decision = route(llm, &settings.orchestration, task, explicit, recommendation)?;
     tracing::info!(
         provider = decision.provider,
         model = decision.model,
@@ -192,11 +225,13 @@ async fn answer(
     llm: &LlmConfig,
     members: bool,
     dirty: &Dirty,
+    classifier: &Classifier,
 ) -> anyhow::Result<AskDone> {
     let ask: AskRequest = request.decode().context("malformed agent:ask payload")?;
     validate_prompt(&ask.prompt)?;
     let workflow = chosen_workflow(settings, &ask)?;
-    let (provider_name, provider) = choose_provider(settings, llm, &ask)?;
+    let recommendation = recommend(settings, llm, &ask, classifier).await;
+    let (provider_name, provider) = choose_provider(settings, llm, &ask, recommendation)?;
     let primary = Target { name: provider_name, provider, settings: tuned(settings, provider, false) };
 
     let base = settings.system_prompt.as_deref().unwrap_or(DEFAULT_SYSTEM_PROMPT);

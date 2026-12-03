@@ -15,6 +15,7 @@ src/
   watch.rs       file system events (notify): decides when the tracker scans; polling is the fallback
   review.rs      pre-indexation review -> review:result
   ask.rs         RAG answers: search via the index service, context assembly, streaming replies
+  orchestrate/   routing by role, bounded model workflows, and the optional task classifier (feature `onnx`); never runs tools
   llm.rs         OpenAI-compatible chat completions client with an incremental SSE parser
   guardrails.rs  prompt validation and secret redaction (applied before context leaves the machine)
 shard.json       the manifest; compiled into the binary and parsed in a unit test

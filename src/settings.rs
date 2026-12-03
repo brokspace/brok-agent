@@ -106,6 +106,53 @@ pub struct OrchestrationSettings {
     pub local_only_roles: Vec<Role>,
     /// Which role serves which kind of task; the first rule that matches wins.
     pub rules: Vec<Rule>,
+    /// The local task classifier, an optional hint for routing.
+    pub classifier: ClassifierSettings,
+}
+
+/// `orchestration.classifier`: a local model that guesses what a question is
+/// about. Off by default; needs a build with the `onnx` feature and model
+/// files already on this machine (nothing is downloaded).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClassifierSettings {
+    /// Whether questions are classified.
+    pub enabled: bool,
+    /// Folder with `tokenizer.json` and the ONNX file; a relative path starts
+    /// at the workspace root.
+    pub model_dir: Option<String>,
+    /// Which ONNX file: `int8` or `full` (`model.onnx`).
+    pub variant: ModelVariant,
+    /// Similarity below which the answer is not used.
+    pub min_confidence: f32,
+    /// Gap to the second category below which the answer is not used.
+    pub min_margin: f32,
+    /// Milliseconds one classification may take.
+    pub timeout_ms: u64,
+}
+
+impl Default for ClassifierSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            model_dir: None,
+            variant: ModelVariant::Int8,
+            min_confidence: 0.82,
+            min_margin: 0.01,
+            timeout_ms: 500,
+        }
+    }
+}
+
+/// The ONNX file of the classifier model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelVariant {
+    /// 8-bit weights, 118 MB. Exported for AVX-512 VNNI; also runs without it.
+    #[default]
+    Int8,
+    /// 32-bit weights, 470 MB, about twice the memory.
+    Full,
 }
 
 impl Default for OrchestrationSettings {
@@ -118,6 +165,7 @@ impl Default for OrchestrationSettings {
             timeout_seconds: 120,
             local_only_roles: Vec::new(),
             rules: Vec::new(),
+            classifier: ClassifierSettings::default(),
         }
     }
 }
@@ -451,6 +499,13 @@ mod tests {
             AgentSettings::from_value(&json!({ "orchestration": { "workflow": "panel", "max_parallel": 3 } })).unwrap();
         assert_eq!((panel.orchestration.workflow, panel.orchestration.max_parallel), (Workflow::Panel, 3));
         assert!(AgentSettings::from_value(&json!({ "orchestration": { "workflow": "dag" } })).is_err());
+        assert!(!on.orchestration.classifier.enabled, "the classifier is its own switch");
+        let with = AgentSettings::from_value(&json!({
+            "orchestration": { "classifier": { "enabled": true, "model_dir": "models/e5", "variant": "full" } }
+        }))
+        .unwrap();
+        assert_eq!(with.orchestration.classifier.variant, ModelVariant::Full);
+        assert!(AgentSettings::from_value(&json!({ "orchestration": { "classifier": { "url": "x" } } })).is_err());
         for bad in [
             json!({ "orchestration": { "rules": [{ "role": "boss" }] } }),
             json!({ "orchestration": { "local_only_roles": ["boss"] } }),

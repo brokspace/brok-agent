@@ -64,8 +64,6 @@ pub struct Explicit<'a> {
 }
 
 /// A suggestion of a local decision model: a role and how sure it is.
-// Built by the classifier of brokspace/brok-agent#92; until then only tests do.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Recommendation {
     /// The suggested role.
@@ -85,7 +83,6 @@ pub enum Source {
     /// A configured rule matched the task.
     Rule,
     /// A local decision model recommended it.
-    #[cfg_attr(not(test), allow(dead_code))]
     DecisionModel,
     /// No orchestration choice applied: `llm.default`, as before.
     Default,

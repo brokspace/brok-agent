@@ -29,6 +29,7 @@ use brok_sdk::prelude::*;
 use tokio::time::MissedTickBehavior;
 use tracing_subscriber::EnvFilter;
 
+use crate::orchestrate::classifier::Service;
 use crate::queue::{AskQueue, Pending};
 use crate::review::Reviewer;
 use crate::settings::{AgentSettings, LlmConfig};
@@ -93,6 +94,7 @@ async fn run() -> anyhow::Result<()> {
         None
     });
     let dirty = ask::Dirty::default();
+    let classifier = load_classifier(&settings, &context.workspace_root);
     let tracking = tokio::spawn(track(
         client.clone(),
         context.workspace_root.clone(),
@@ -141,7 +143,7 @@ async fn run() -> anyhow::Result<()> {
                     // Neither branch waits here, so shutdown is handled even when full.
                     if let Some(ticket) = asks.admit() {
                         let request = event.id;
-                        let work = ask::handle(client.clone(), event, Arc::clone(&settings), Arc::clone(&llm), members, Arc::clone(&dirty));
+                        let work = ask::handle(client.clone(), event, Arc::clone(&settings), Arc::clone(&llm), members, Arc::clone(&dirty), Arc::clone(&classifier));
                         pending.track(request, tokio::spawn(ticket.run(work)).abort_handle());
                     } else {
                         tracing::warn!("too many questions at once; refusing one");
@@ -171,6 +173,29 @@ enum Trigger {
     Polling(tokio::time::Interval),
     /// File system events, with an optional safety scan on a timer.
     Events { watcher: Box<FsWatcher>, reconcile: Option<tokio::time::Interval> },
+}
+
+/// Loads the task classifier in the background, when it is asked for: until it
+/// is ready, questions are routed without it.
+fn load_classifier(settings: &AgentSettings, root: &std::path::Path) -> ask::Classifier {
+    let classifier = ask::Classifier::default();
+    let orchestration = &settings.orchestration;
+    if orchestration.enabled && orchestration.classifier.enabled {
+        let (slot, settings, root) = (Arc::clone(&classifier), orchestration.classifier.clone(), root.to_path_buf());
+        tokio::spawn(async move {
+            match tokio::task::spawn_blocking(move || Service::load(&settings, &root)).await {
+                Ok(service) => {
+                    match service.unavailable() {
+                        Some(why) => tracing::warn!("the task classifier is not available: {why}"),
+                        None => tracing::info!("task classifier ready"),
+                    }
+                    let _ = slot.set(service);
+                }
+                Err(e) => tracing::warn!("the task classifier could not be loaded: {e}"),
+            }
+        });
+    }
+    classifier
 }
 
 /// Starts watching, or says why the workspace is polled instead.
