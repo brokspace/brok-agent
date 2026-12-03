@@ -1148,6 +1148,35 @@ pub(crate) mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn without_the_switches_the_classifier_changes_nothing() {
+        let (provider, _) = model_server(String::new()).await;
+        let llm = LlmConfig {
+            default: "main".into(),
+            providers: [("main".to_owned(), provider.clone()), ("other".to_owned(), provider)].into(),
+            fallback: None,
+            roles: [("reviewer".to_owned(), "other".to_owned())].into(),
+        };
+        let classifier = Classifier::default();
+        assert!(classifier.set(crate::orchestrate::classifier::tests::service(None)).is_ok());
+        let ask: AskRequest = serde_json::from_str(r#"{"prompt":"[CodeReview]"}"#).unwrap();
+        let named: AskRequest = serde_json::from_str(r#"{"prompt":"[CodeReview]","provider":"main"}"#).unwrap();
+
+        let mut settings = AgentSettings::default();
+        for (orchestration, enabled) in [(false, false), (false, true), (true, false)] {
+            settings.orchestration.enabled = orchestration;
+            settings.orchestration.classifier.enabled = enabled;
+            let got = recommend(&settings, &llm, &ask, &classifier).await;
+            assert_eq!(got, None, "{orchestration} {enabled}");
+            assert_eq!(choose_provider(&settings, &llm, &ask, got).unwrap().0, "main");
+        }
+        settings.orchestration.enabled = true;
+        settings.orchestration.classifier.enabled = true;
+        assert_eq!(recommend(&settings, &llm, &named, &classifier).await, None, "a named provider wins");
+        let got = recommend(&settings, &llm, &ask, &classifier).await;
+        assert_eq!(choose_provider(&settings, &llm, &ask, got).unwrap().0, "other");
+    }
+
     #[test]
     fn a_request_from_before_workflows_takes_the_single_model_path() {
         let old: AskRequest = serde_json::from_str(r#"{"prompt":"hi","provider":null}"#).unwrap();
