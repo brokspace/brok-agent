@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Changed
+
+- More tests of the model workflows: the parallel cap, models that never answer, and requests from before workflows ([brok#167](https://github.com/brokspace/brok/issues/167)).
+
 ## [0.7.0] - 2026-12-02
 
 ### Changed

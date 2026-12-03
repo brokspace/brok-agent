@@ -386,4 +386,63 @@ mod tests {
         assert!(error.contains("local only"), "{error}");
         assert!(requests(&seen["a"]).is_empty(), "nothing was asked before the rule was checked");
     }
+
+    #[tokio::test]
+    async fn a_panel_never_asks_more_models_than_max_parallel() {
+        let (llm, seen) = setup(
+            &[
+                ("a", completion("ONE")),
+                ("b", completion("TWO")),
+                ("c", completion("THREE")),
+                ("merge", final_answer("MERGED")),
+            ],
+            &[("primary", "a"), ("planner", "b"), ("reviewer", "c"), ("synthesizer", "merge")],
+        )
+        .await;
+        assert_eq!(answer(&llm, &settings(Workflow::Panel)).await.unwrap().1, "MERGED");
+        assert!(requests(&seen["c"]).is_empty(), "the default cap is 2");
+
+        let mut wider = settings(Workflow::Panel);
+        wider.orchestration.max_parallel = 3;
+        answer(&llm, &wider).await.unwrap();
+        assert!(requests(&seen["c"]).contains("POST"));
+    }
+
+    /// A provider that accepts the request and never answers. The listener is
+    /// returned so it lives as long as the test.
+    async fn silent() -> (LlmProvider, tokio::net::TcpListener) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut provider, _) = model_server(completion("unused")).await;
+        provider.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        (provider, listener)
+    }
+
+    #[tokio::test]
+    async fn a_draft_that_never_comes_ends_the_run_at_the_time_limit() {
+        let (mut llm, seen) =
+            setup(&[("a", completion("x")), ("b", final_answer("y"))], &[("primary", "a"), ("reviewer", "b")]).await;
+        let (provider, _listener) = silent().await;
+        llm.providers.insert("a".into(), provider);
+        let mut short = settings(Workflow::Review);
+        short.orchestration.timeout_seconds = 1;
+        let error = answer(&llm, &short).await.unwrap_err().to_string();
+        assert!(error.contains("did not answer within 1 s"), "{error}");
+        assert!(requests(&seen["b"]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_panel_member_that_times_out_is_left_out() {
+        let (mut llm, seen) = setup(
+            &[("a", completion("ONLY ANSWER")), ("b", completion("unused")), ("merge", final_answer("MERGED"))],
+            &[("primary", "a"), ("planner", "b"), ("synthesizer", "merge")],
+        )
+        .await;
+        let (provider, _listener) = silent().await;
+        llm.providers.insert("b".into(), provider);
+        let mut short = settings(Workflow::Panel);
+        short.orchestration.timeout_seconds = 1;
+        assert_eq!(answer(&llm, &short).await.unwrap().1, "MERGED");
+        let merged = requests(&seen["merge"]);
+        assert!(merged.contains("ONLY ANSWER") && !merged.contains("Answer 2"), "{merged}");
+    }
 }
