@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Added
 
+- An offline evaluation of the task classifier on requests it was not tuned on, against routing by rules alone ([#93](https://github.com/brokspace/brok-agent/issues/93), [results](docs/task-classifier-evaluation.md)).
 - An optional local task classifier, off by default and only in builds with `--features onnx` (not the release binaries): `multilingual-e5-small` compared with example sentences in English and Portuguese guesses the kind of question and may suggest one of your roles to routing. It abstains when unsure, never downloads anything and only reads checksum-verified files ([#92](https://github.com/brokspace/brok-agent/issues/92), [docs](docs/task-classifier.md)).
 
 ### Changed

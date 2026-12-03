@@ -5,7 +5,7 @@ use crate::settings::{LlmProvider, ModelVariant};
 
 /// One axis per category: a text points at the categories whose names (in
 /// `[...]`) or prototypes it is.
-struct Fake {
+pub(super) struct Fake {
     slow: Option<Duration>,
 }
 
@@ -35,11 +35,11 @@ impl Embed for Fake {
     }
 }
 
-fn service(slow: Option<Duration>) -> Service {
+pub(crate) fn service(slow: Option<Duration>) -> Service {
     Service::new(Classifier::new(Arc::new(Fake { slow })))
 }
 
-fn llm(roles: &[(&str, &str)]) -> LlmConfig {
+pub(super) fn llm(roles: &[(&str, &str)]) -> LlmConfig {
     let provider = LlmProvider {
         base_url: "http://localhost:11434/v1".into(),
         model: "m".into(),

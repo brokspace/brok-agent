@@ -337,4 +337,6 @@ fn load_model(_: &std::path::Path, _: &ClassifierSettings) -> anyhow::Result<Arc
 }
 
 #[cfg(test)]
-mod tests;
+mod evaluation;
+#[cfg(test)]
+pub(crate) mod tests;

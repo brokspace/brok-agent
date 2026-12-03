@@ -93,7 +93,7 @@ Read these with care:
   raising `min_confidence` is of little use.
 - Centroids were chosen over the closest example and the mean of the three closest, and the thresholds were
   picked, **on these same fixtures**: the figures are optimistic. The set is small and written by hand.
-- Whether the suggestion makes answers better than the rules alone is not measured (brok-agent#93).
+- Routing with and without it is compared in [the evaluation](task-classifier-evaluation.md); whether answers get better is not measured.
 
 Run it again:
 
