@@ -1114,6 +1114,13 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_request_from_before_workflows_takes_the_single_model_path() {
+        let old: AskRequest = serde_json::from_str(r#"{"prompt":"hi","provider":null}"#).unwrap();
+        assert_eq!(old.workflow, None);
+        assert_eq!(chosen_workflow(&AgentSettings::default(), &old).unwrap(), Workflow::Single);
+    }
+
+    #[test]
     fn a_request_may_name_the_workflow_only_when_orchestration_is_on() {
         let mut settings = AgentSettings::default();
         let mut request = ask("q");
