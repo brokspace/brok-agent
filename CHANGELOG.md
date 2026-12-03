@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Added
 
+- A test that the task classifier is given a bounded input and never runs two inferences at once, even after timeouts ([#91](https://github.com/brokspace/brok-agent/issues/91)).
 - CI runs orchestrated questions end to end through a released brok and local fake model servers, including a cancelled panel ([brok#167](https://github.com/brokspace/brok/issues/167)).
 
 ## [0.8.0] - 2026-12-03
