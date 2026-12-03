@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-03
+
 ### Added
 
 - An offline evaluation of the task classifier on requests it was not tuned on, against routing by rules alone ([#93](https://github.com/brokspace/brok-agent/issues/93), [results](docs/task-classifier-evaluation.md)).
