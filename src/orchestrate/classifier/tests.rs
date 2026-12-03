@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
 use super::*;
 use crate::settings::{LlmProvider, ModelVariant};
@@ -115,6 +116,42 @@ async fn doubt_and_failure_fall_back_with_a_reason() {
 
     let broken = Service::new(Err(anyhow::anyhow!("model.onnx is missing")));
     check(broken.classify("[CodeReview]", &settings, &roles).await, "model.onnx is missing");
+}
+
+/// Keeps how long each question was and the most it was given at once.
+#[derive(Default)]
+struct Watched {
+    running: AtomicUsize,
+    most_at_once: AtomicUsize,
+    longest: AtomicUsize,
+}
+
+impl Embed for Arc<Watched> {
+    fn embed(&self, text: &str) -> anyhow::Result<Vec<f32>> {
+        if let Some(query) = text.strip_prefix("query: ") {
+            self.longest.fetch_max(query.chars().count(), SeqCst);
+            self.most_at_once.fetch_max(self.running.fetch_add(1, SeqCst) + 1, SeqCst);
+            std::thread::sleep(Duration::from_millis(50));
+            self.running.fetch_sub(1, SeqCst);
+        }
+        Ok(vec![1.0])
+    }
+}
+
+#[tokio::test]
+async fn inference_is_bounded_in_input_and_never_piles_up() {
+    let watched = Arc::new(Watched::default());
+    let service = Service::new(Classifier::new(Arc::new(Arc::clone(&watched))));
+    let (roles, long) = (llm(&[]), "é".repeat(MAX_INPUT_CHARS * 3));
+    // The first two give up while the model is still busy with the first.
+    let quick = ClassifierSettings { timeout_ms: 5, ..ClassifierSettings::default() };
+    let patient = ClassifierSettings { timeout_ms: 5_000, ..ClassifierSettings::default() };
+    for settings in [&quick, &quick] {
+        assert_eq!(service.classify(&long, settings, &roles).await.fallback, Some(Fallback::Timeout));
+    }
+    tokio::join!(service.classify(&long, &patient, &roles), service.classify(&long, &patient, &roles));
+    assert_eq!(watched.most_at_once.load(SeqCst), 1);
+    assert_eq!(watched.longest.load(SeqCst), MAX_INPUT_CHARS);
 }
 
 #[test]
