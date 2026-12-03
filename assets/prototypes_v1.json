@@ -1,0 +1,117 @@
+{
+ "version": "e5-small-proto-v1",
+ "categories": [
+  {
+   "category": "code_explanation",
+   "utterances": [
+    "explain how this function works",
+    "what does this class do",
+    "walk me through the request handling flow",
+    "help me understand this piece of code",
+    "how does the cache invalidation work here",
+    "explique como esta função funciona",
+    "o que esta classe faz",
+    "me ajude a entender este trecho de código",
+    "como funciona o fluxo de autenticação neste módulo"
+   ]
+  },
+  {
+   "category": "code_generation",
+   "utterances": [
+    "write a function that parses this format",
+    "implement an endpoint to create users",
+    "add a retry option to the HTTP client",
+    "create a React component for the settings page",
+    "generate the SQL migration for a new table",
+    "escreva uma função que valide um CPF",
+    "implemente um endpoint para cadastrar pedidos",
+    "adicione paginação a esta listagem",
+    "crie um script que converta CSV para JSON"
+   ]
+  },
+  {
+   "category": "debugging",
+   "utterances": [
+    "why is this function returning null on timeout",
+    "diagnose this stack trace",
+    "the build fails with a linker error, what is wrong",
+    "this test is flaky, find the cause",
+    "the server crashes when the list is empty",
+    "me ajude a debugar esse erro",
+    "por que essa requisição está retornando 500",
+    "o programa trava quando o arquivo é grande",
+    "descubra a causa desta exceção"
+   ]
+  },
+  {
+   "category": "code_review",
+   "utterances": [
+    "review my staged changes",
+    "check this diff for bugs and edge cases",
+    "look over this pull request before I merge",
+    "give me feedback on the code I just wrote",
+    "is there anything risky in these changes",
+    "revise minhas alterações antes do commit",
+    "faça uma revisão deste pull request",
+    "veja se há problemas neste diff",
+    "avalie a qualidade do código que acabei de escrever"
+   ]
+  },
+  {
+   "category": "test_generation",
+   "utterances": [
+    "write unit tests for this module",
+    "add test cases covering the edge conditions",
+    "generate integration tests for the API",
+    "create a regression test for this bug",
+    "what tests are missing, and write them",
+    "escreva testes unitários para esta classe",
+    "adicione casos de teste para os limites",
+    "gere testes de integração para o endpoint",
+    "crie um teste que reproduza essa falha"
+   ]
+  },
+  {
+   "category": "commit_message",
+   "utterances": [
+    "write a conventional commit message for staged diff",
+    "generate a commit title and body",
+    "summarize these changes as a commit message",
+    "suggest a commit subject line for this work",
+    "draft the squash commit message",
+    "escreva uma mensagem de commit para essas mudanças",
+    "gere o título e o corpo do commit",
+    "sugira uma mensagem de commit convencional",
+    "resuma as alterações em um commit"
+   ]
+  },
+  {
+   "category": "architecture_design",
+   "utterances": [
+    "how should we structure this service",
+    "propose an architecture for event processing",
+    "compare a monolith with microservices for this product",
+    "design the data model for multi tenancy",
+    "plan how to split this module into layers",
+    "como devemos estruturar este serviço",
+    "proponha uma arquitetura para processamento de eventos",
+    "qual a melhor forma de dividir o sistema em módulos",
+    "desenhe o modelo de dados para vários clientes"
+   ]
+  },
+  {
+   "category": "general_question",
+   "utterances": [
+    "what is the difference between TCP and UDP",
+    "which license should an open source project use",
+    "what does idempotent mean",
+    "how do I install Node on Ubuntu",
+    "what is the latest stable version of Python",
+    "qual a diferença entre processo e thread",
+    "o que significa idempotente",
+    "como instalo o Docker no Linux",
+    "para que serve um índice em banco de dados"
+   ]
+  }
+ ]
+}

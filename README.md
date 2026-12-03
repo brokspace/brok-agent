@@ -99,6 +99,7 @@ shards:
 | `orchestration.max_parallel` / `max_model_calls` / `timeout_seconds` | `2` / `4` / `120` | Models asked at once in a panel, calls one question may cost (a workflow that needs more is refused before the first call), and seconds the steps before the answer may take. |
 | `orchestration.rules` | `[]` | `[{ skill: true, min_chars: 4000, role: reviewer }]`: the first rule whose conditions all hold sends the task to that role (`primary`, `planner`, `reviewer` or `synthesizer`, set in `llm.roles`). An explicit `--provider` always wins. |
 | `orchestration.local_only_roles` | `[]` | Roles that only a provider on this machine (a loopback address) may serve; a rule that would break this is skipped, never overridden. |
+| `orchestration.classifier.enabled` | `false` | A local model guesses what a question is about and may pick a role from it. Needs `orchestration.enabled`, a build with `--features onnx` and model files on this machine: see [the task classifier](docs/task-classifier.md), with `model_dir`, `variant`, `min_confidence`, `min_margin` and `timeout_ms`. |
 
 With events, an idle workspace costs no `git` process at all (polling starts about three per repository every
 `watch_interval_secs`). Directories that are ignored by git, hidden build output (`node_modules`, `target`, `dist`,

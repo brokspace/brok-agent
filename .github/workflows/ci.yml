@@ -62,3 +62,11 @@ jobs:
       - name: Test
         working-directory: brok-agent
         run: cargo test --locked
+      # The optional task classifier. Its tests with the model files are
+      # ignored: CI downloads no model.
+      - name: Clippy and test with ONNX
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: brok-agent
+        run: |
+          cargo clippy --all-targets --locked --features onnx -- -D warnings
+          cargo test --locked --features onnx
