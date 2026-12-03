@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+
+- An optional local task classifier, off by default and only in builds with `--features onnx` (not the release binaries): `multilingual-e5-small` compared with example sentences in English and Portuguese guesses the kind of question and may suggest one of your roles to routing. It abstains when unsure, never downloads anything and only reads checksum-verified files ([#92](https://github.com/brokspace/brok-agent/issues/92), [docs](docs/task-classifier.md)).
+
 ### Changed
 
 - More tests of the model workflows: the parallel cap, models that never answer, and requests from before workflows ([brok#167](https://github.com/brokspace/brok/issues/167)).

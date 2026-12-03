@@ -3,5 +3,8 @@
 //! `shards.brok-agent.settings.orchestration.enabled` is true, and then it
 //! only decides; it never runs tools or commands.
 
+pub mod classifier;
+#[cfg(feature = "onnx")]
+mod e5;
 pub mod routing;
 pub mod workflow;
