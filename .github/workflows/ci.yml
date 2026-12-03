@@ -70,3 +70,16 @@ jobs:
         run: |
           cargo clippy --all-targets --locked --features onnx -- -D warnings
           cargo test --locked --features onnx
+      # `brok ask` through brok and this agent, with local fake model servers.
+      - name: End to end with brok
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: brok-agent
+        env:
+          BROK_VERSION: v0.20.0
+          BROK_SHA256: 2053c9a69840d9e52fb84a0a9471b7eb729f74a7f2cfdfc322c3daf813a5d453
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/brok" "https://github.com/brokspace/brok/releases/download/$BROK_VERSION/brok-linux-x86_64"
+          echo "$BROK_SHA256  $RUNNER_TEMP/brok" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/brok"
+          cargo build --locked
+          python3 tests/e2e/orchestration.py "$RUNNER_TEMP/brok" "${CARGO_TARGET_DIR:-target}/debug/brok-agent"
