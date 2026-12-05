@@ -486,6 +486,25 @@ const SHORTENED: &str = "\n[shortened]";
 /// Stands in for an earlier answer that does not fit.
 const OMITTED: &str = "[earlier answer omitted]";
 
+/// Starts the history when turns were left out: `[N earlier turns not
+/// included]` and a line break. `brok chat` puts the same note on the first
+/// turn it sends once it has dropped turns itself.
+fn left_out_note(turns: usize) -> String {
+    let plural = if turns == 1 { "" } else { "s" };
+    format!("[{turns} earlier turn{plural} not included]\n")
+}
+
+/// The count of a [`left_out_note`] at the start of `text`, and the text
+/// after it.
+fn strip_left_out_note(text: &str) -> Option<(usize, &str)> {
+    let (count, rest) = text.strip_prefix('[')?.split_once(' ')?;
+    let count: usize = count.parse().ok()?;
+    let rest = rest
+        .strip_prefix("earlier turns not included]\n")
+        .or_else(|| rest.strip_prefix("earlier turn not included]\n"))?;
+    Some((count, rest))
+}
+
 /// The conversation so far as chat messages, oldest first, within the turn
 /// count and `limit`.
 ///
@@ -494,30 +513,62 @@ const OMITTED: &str = "[earlier answer omitted]";
 /// questions, then the newest answer (shortened if needed, never below half
 /// the limit for lack of earlier questions), then earlier answers that still
 /// fit. Roles keep alternating: an answer left out is replaced by a note, and
-/// an answer is never sent without its question.
+/// an answer is never sent without its question. Turns left out entirely,
+/// here or already by the client, are counted in a [`left_out_note`] at the
+/// start of the first message, paid from `limit` like the rest.
 fn history_messages(history: &[ChatTurn], limit: Limit) -> Vec<Message> {
-    let mut exchanges: Vec<(&str, Option<String>)> = Vec::new();
-    for turn in &history[history.len().saturating_sub(MAX_HISTORY_TURNS)..] {
-        match (turn.role, exchanges.last_mut()) {
-            (ChatRole::User, _) => exchanges.push((&turn.content, None)),
-            (ChatRole::Assistant, Some((_, Some(answer)))) => {
+    let mut turns: Vec<(ChatRole, &str)> = history.iter().map(|t| (t.role, t.content.as_str())).collect();
+    let mut left_out = 0;
+    if let Some((ChatRole::User, first)) = turns.first_mut()
+        && let Some((count, rest)) = strip_left_out_note(first)
+    {
+        left_out = count;
+        *first = rest;
+    }
+
+    let (messages, kept) = fit_history(&turns, limit);
+    if messages.is_empty() || left_out + turns.len() == kept {
+        return messages;
+    }
+    // Room for the longest note this can need, so it always fits.
+    let room = limit.amount().saturating_sub(limit.cost(&left_out_note(left_out + turns.len())));
+    let (mut messages, kept) = fit_history(&turns, limit.with_amount(room));
+    if let Some(first) = messages.first_mut().filter(|_| left_out + turns.len() > kept) {
+        first.content = format!("{}{}", left_out_note(left_out + turns.len() - kept), first.content);
+    }
+    messages
+}
+
+/// [`history_messages`] without the note, and how many turns the messages
+/// stand for.
+fn fit_history(history: &[(ChatRole, &str)], limit: Limit) -> (Vec<Message>, usize) {
+    // Each exchange: its question, its answer, and the turns they came from.
+    let mut exchanges: Vec<(&str, Option<String>, usize)> = Vec::new();
+    for &(role, content) in &history[history.len().saturating_sub(MAX_HISTORY_TURNS)..] {
+        match (role, exchanges.last_mut()) {
+            (ChatRole::User, _) => exchanges.push((content, None, 1)),
+            (ChatRole::Assistant, Some((_, Some(answer), turns))) => {
                 answer.push_str("\n\n");
-                answer.push_str(&turn.content);
+                answer.push_str(content);
+                *turns += 1;
             }
-            (ChatRole::Assistant, Some((_, answer))) => *answer = Some(turn.content.clone()),
+            (ChatRole::Assistant, Some((_, answer, turns))) => {
+                *answer = Some(content.to_owned());
+                *turns += 1;
+            }
             (ChatRole::Assistant, None) => {} // its question is no longer here
         }
     }
-    let Some(((question, answer), earlier)) = exchanges.split_last() else { return Vec::new() };
+    let Some(((question, answer, newest_turns), earlier)) = exchanges.split_last() else { return (Vec::new(), 0) };
 
     let max = limit.amount();
     let reserved = answer.as_deref().map_or(0, |a| limit.cost(a).min(max / 2));
-    let Some(question) = shorten(question, limit, max - reserved) else { return Vec::new() };
+    let Some(question) = shorten(question, limit, max - reserved) else { return (Vec::new(), 0) };
     let mut used = limit.cost(&question) + reserved;
 
     // Earlier questions, newest first, each with at least a note as answer.
     let mut kept: Vec<Option<(&str, Option<&str>)>> = vec![None; earlier.len()];
-    for (slot, (question, answer)) in kept.iter_mut().zip(earlier).rev() {
+    for (slot, (question, answer, _)) in kept.iter_mut().zip(earlier).rev() {
         let note = answer.as_deref().map(|a| if limit.cost(a) <= limit.cost(OMITTED) { a } else { OMITTED });
         let cost = limit.cost(question) + note.map_or(0, |n| limit.cost(n));
         if used + cost <= max {
@@ -528,7 +579,7 @@ fn history_messages(history: &[ChatTurn], limit: Limit) -> Vec<Message> {
 
     let answer = match answer {
         Some(answer) => {
-            let Some(answer) = shorten(answer, limit, max - (used - reserved)) else { return Vec::new() };
+            let Some(answer) = shorten(answer, limit, max - (used - reserved)) else { return (Vec::new(), 0) };
             used = used - reserved + limit.cost(&answer);
             Some(answer)
         }
@@ -536,7 +587,7 @@ fn history_messages(history: &[ChatTurn], limit: Limit) -> Vec<Message> {
     };
 
     // Earlier answers in full where they still fit.
-    for (slot, (_, full)) in kept.iter_mut().zip(earlier).rev() {
+    for (slot, (_, full, _)) in kept.iter_mut().zip(earlier).rev() {
         let (Some((_, Some(note))), Some(full)) = (slot, full.as_deref()) else { continue };
         let extra = limit.cost(full).saturating_sub(limit.cost(note));
         if used + extra <= max {
@@ -546,13 +597,15 @@ fn history_messages(history: &[ChatTurn], limit: Limit) -> Vec<Message> {
     }
 
     let mut messages = Vec::new();
-    for (question, answer) in kept.into_iter().flatten() {
+    let mut turns = *newest_turns;
+    for ((question, answer), (_, _, from)) in kept.into_iter().zip(earlier).filter_map(|(k, e)| Some((k?, e))) {
         messages.push(Message::user(question));
         messages.extend(answer.map(Message::assistant));
+        turns += from;
     }
     messages.push(Message::user(&question));
     messages.extend(answer.as_deref().map(Message::assistant));
-    messages
+    (messages, turns)
 }
 
 /// `text` if it costs at most `room`, else its longest beginning that does
@@ -628,7 +681,7 @@ pub(crate) mod tests {
             .collect();
         let messages = history_messages(&history, Limit::Chars(MAX_HISTORY_CHARS));
         assert_eq!(messages.len(), MAX_HISTORY_TURNS);
-        assert_eq!(messages.first().unwrap().content, "m8");
+        assert_eq!(messages.first().unwrap().content, "[8 earlier turns not included]\nm8");
         assert_eq!(messages.last().unwrap(), &Message::assistant("m19"));
         assert_eq!(messages[0].role, crate::llm::Role::User);
     }
@@ -680,36 +733,88 @@ pub(crate) mod tests {
     }
 
     /// Whatever the sizes and the limit: within it, alternating, in order,
-    /// starting with a question.
+    /// starting with a question, and every turn left out counted in the note,
+    /// including turns the client already dropped.
     #[test]
     fn history_stays_within_its_limit_and_well_formed() {
         for size in [0, 1, 20, 300, 5_000] {
-            let history: Vec<ChatTurn> = (0..15)
-                .flat_map(|n| {
-                    [
-                        turn(ChatRole::User, &format!("{n} é {}", "q".repeat(size / 7))),
-                        turn(ChatRole::Assistant, &"ã".repeat(size + n)),
-                    ]
-                })
-                // A window that starts in the middle of an exchange.
-                .skip(1)
-                .collect();
-            for amount in [0, 1, 5, 12, 13, 25, 40, 150, 1_200, 12_000, 1_000_000] {
-                for limit in [Limit::Chars(amount), Limit::Tokens(amount)] {
-                    let messages = history_messages(&history, limit);
-                    let used: usize = messages.iter().map(|m| limit.cost(&m.content)).sum();
-                    assert!(used <= amount, "{size} {limit:?}: {used}");
-                    assert!(messages.len() <= MAX_HISTORY_TURNS);
-                    for (i, message) in messages.iter().enumerate() {
-                        let expected = if i % 2 == 0 { Message::user("") } else { Message::assistant("") };
-                        assert_eq!(message.role, expected.role, "{size} {limit:?} at {i}");
+            for (exchanges, from_client) in [(15, 0), (3, 0), (6, 0), (6, 7), (15, 1)] {
+                let mut history: Vec<ChatTurn> = (0..exchanges)
+                    .flat_map(|n| {
+                        [
+                            turn(ChatRole::User, &format!("{n} é {}", "q".repeat(size / 7))),
+                            turn(ChatRole::Assistant, &"ã".repeat(size + n)),
+                        ]
+                    })
+                    .collect();
+                if from_client > 0 {
+                    // Like `brok chat` once it has dropped turns itself.
+                    history[0].content = format!("{}{}", left_out_note(from_client), history[0].content);
+                } else if exchanges == 15 {
+                    // A window that starts in the middle of an exchange.
+                    history.remove(0);
+                }
+                let total = from_client + history.len();
+                for amount in [0, 1, 5, 12, 13, 25, 40, 150, 1_200, 12_000, 1_000_000] {
+                    for limit in [Limit::Chars(amount), Limit::Tokens(amount)] {
+                        let case = format!("{size} {exchanges} {from_client} {limit:?}");
+                        let mut messages = history_messages(&history, limit);
+                        let used: usize = messages.iter().map(|m| limit.cost(&m.content)).sum();
+                        assert!(used <= amount, "{case}: {used}");
+                        assert!(messages.len() <= MAX_HISTORY_TURNS);
+                        for (i, message) in messages.iter().enumerate() {
+                            let expected = if i % 2 == 0 { Message::user("") } else { Message::assistant("") };
+                            assert_eq!(message.role, expected.role, "{case} at {i}");
+                        }
+                        // Each message here stands for one turn: the note counts the rest.
+                        let left_out = match messages.first_mut() {
+                            Some(first) => match strip_left_out_note(&first.content) {
+                                Some((count, rest)) => {
+                                    first.content = rest.to_owned();
+                                    count
+                                }
+                                None => 0,
+                            },
+                            None => total,
+                        };
+                        assert_eq!(left_out + messages.len(), total, "{case}");
+                        assert!(messages.iter().all(|m| !m.content.contains("not included]")), "{case}");
+                        let numbers: Vec<u32> = messages
+                            .iter()
+                            .step_by(2)
+                            .filter_map(|m| m.content.split(' ').next()?.parse().ok())
+                            .collect();
+                        assert_eq!(numbers.len(), messages.len().div_ceil(2), "{case}");
+                        assert!(numbers.windows(2).all(|w| w[0] < w[1]), "{numbers:?}");
                     }
-                    let numbers: Vec<u32> =
-                        messages.iter().step_by(2).filter_map(|m| m.content.split(' ').next()?.parse().ok()).collect();
-                    assert!(numbers.windows(2).all(|w| w[0] < w[1]), "{numbers:?}");
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_left_out_note_reads_back() {
+        assert_eq!(left_out_note(1), "[1 earlier turn not included]\n");
+        assert_eq!(strip_left_out_note(&format!("{}q", left_out_note(1))), Some((1, "q")));
+        assert_eq!(strip_left_out_note(&format!("{}q", left_out_note(40))), Some((40, "q")));
+        assert_eq!(strip_left_out_note("[shortened] q"), None);
+        assert_eq!(strip_left_out_note("[x earlier turns not included]\nq"), None);
+    }
+
+    #[test]
+    fn a_client_note_survives_when_its_turn_is_kept() {
+        let history = vec![
+            turn(ChatRole::User, &format!("{}one", left_out_note(4))),
+            turn(ChatRole::Assistant, "first"),
+            turn(ChatRole::User, "two"),
+            turn(ChatRole::Assistant, "second"),
+        ];
+        let messages = history_messages(&history, Limit::Chars(MAX_HISTORY_CHARS));
+        assert_eq!(messages[0], Message::user("[4 earlier turns not included]\none"));
+        assert_eq!(messages.len(), 4);
+        // Too small for the first exchange: its two turns join the count.
+        let messages = history_messages(&history, Limit::Chars(45));
+        assert_eq!(messages, [Message::user("[6 earlier turns not included]\ntwo"), Message::assistant("second")]);
     }
 
     #[test]
