@@ -6,7 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-05
+
 ### Added
+
+- Turns left out of the conversation history, because they are older than the last 12 or do not fit the history limit, are no longer dropped silently: the first message sent starts with a note such as `[8 earlier turns not included]`, paid from the history limit. A note of that form on the first turn a client sends (as `brok chat` adds once it drops turns) is read and added to the count (refs [#24](https://github.com/brokspace/brok-agent/issues/24)).
 
 - A test that the task classifier is given a bounded input and never runs two inferences at once, even after timeouts ([#91](https://github.com/brokspace/brok-agent/issues/91)).
 - CI runs orchestrated questions end to end through a released brok and local fake model servers, including a cancelled panel ([brok#167](https://github.com/brokspace/brok/issues/167)).
