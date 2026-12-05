@@ -140,8 +140,12 @@ crowds out the rest. Source references (`path:start-end`) are kept on every chun
 No tokenizer is bundled. The estimate is conservative (one token per 3 ASCII characters, one per other
 character), so it over-counts and a prompt that fits the estimate fits the model. Each answer logs the
 estimated tokens of every part (`prompt assembled`): counts only, never prompt or source text. Without
-`max_input_tokens` the character limits behave as before. Actual usage reported by the provider is not
-collected yet (it needs a field in the `agent:ask.done` payload of `brok-sdk`).
+`max_input_tokens` the character limits behave as before.
+
+The tokens the provider actually used are sent with each answer (`usage` in `agent:ask.done`: input
+and output tokens, summed over the calls of a workflow) and logged as `provider usage`, counts only.
+Streaming requests ask for them with `stream_options.include_usage`; a server that rejects that option
+is asked again without it, and an answer whose provider reports nothing has no `usage`.
 
 ```yaml
 shards:

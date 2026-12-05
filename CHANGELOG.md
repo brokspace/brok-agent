@@ -10,6 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Added
 
+- Provider-reported token usage: each answer's `agent:ask.done` carries `usage` (input and output tokens, summed over the calls of a workflow), read from the provider's `usage` (requested with `stream_options.include_usage` when streaming, asked again without it if a server rejects the option) and logged as counts only. Needs brok-sdk 0.5 (refs [#23](https://github.com/brokspace/brok-agent/issues/23), [brok#71](https://github.com/brokspace/brok/issues/71)).
+
 - Turns left out of the conversation history, because they are older than the last 12 or do not fit the history limit, are no longer dropped silently: the first message sent starts with a note such as `[8 earlier turns not included]`, paid from the history limit. A note of that form on the first turn a client sends (as `brok chat` adds once it drops turns) is read and added to the count (refs [#24](https://github.com/brokspace/brok-agent/issues/24)).
 
 - A test that the task classifier is given a bounded input and never runs two inferences at once, even after timeouts ([#91](https://github.com/brokspace/brok-agent/issues/91)).

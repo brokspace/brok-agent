@@ -5,7 +5,10 @@
 //! OpenAI-compatible endpoints, and OpenAI itself.
 
 use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use brok_sdk::payload::TokenUsage;
 
 use futures_util::{Stream, StreamExt, stream};
 use serde::Serialize;
@@ -145,6 +148,33 @@ impl Message {
     }
 }
 
+/// The tokens providers reported, added up over the calls that share it.
+/// Counts only. Clones share the same total.
+#[derive(Debug, Clone, Default)]
+pub struct Meter(Arc<Mutex<Option<TokenUsage>>>);
+
+impl Meter {
+    /// Adds one call's report.
+    pub fn add(&self, usage: TokenUsage) {
+        let mut total = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let total = total.get_or_insert_default();
+        total.input_tokens += usage.input_tokens;
+        total.output_tokens += usage.output_tokens;
+    }
+
+    /// Adds what `other` counted, if anything.
+    pub fn absorb(&self, other: &Meter) {
+        if let Some(usage) = other.total() {
+            self.add(usage);
+        }
+    }
+
+    /// The total so far; `None` when no call reported usage.
+    pub fn total(&self) -> Option<TokenUsage> {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// Client bound to one provider.
 #[derive(Debug, Clone)]
 pub struct LlmClient {
@@ -154,6 +184,7 @@ pub struct LlmClient {
     api_key: Option<String>,
     temperature: Option<f32>,
     max_tokens: Option<u32>,
+    meter: Meter,
 }
 
 impl LlmClient {
@@ -178,7 +209,13 @@ impl LlmClient {
             api_key,
             temperature: provider.temperature,
             max_tokens: provider.max_tokens,
+            meter: Meter::default(),
         })
+    }
+
+    /// The tokens this client's calls reported, as they arrive.
+    pub fn meter(&self) -> Meter {
+        self.meter.clone()
     }
 
     /// Model name.
@@ -194,7 +231,27 @@ impl LlmClient {
         if let Some(m) = self.max_tokens {
             body["max_tokens"] = json!(m);
         }
-        let mut request = self.http.post(&self.endpoint).json(&body);
+        if stream {
+            // Without it, OpenAI-compatible servers send no usage when streaming.
+            body["stream_options"] = json!({ "include_usage": true });
+        }
+        match self.post(&body, stream).await {
+            // A server that rejects the option (unknown field) still answers without it.
+            Err(LlmError::Status { status: 400 | 422, body: message })
+                if stream && message.contains("stream_options") =>
+            {
+                tracing::debug!("the provider does not take stream_options; asking without usage");
+                if let Some(fields) = body.as_object_mut() {
+                    fields.remove("stream_options");
+                }
+                self.post(&body, stream).await
+            }
+            result => result,
+        }
+    }
+
+    async fn post(&self, body: &Value, stream: bool) -> Result<reqwest::Response, LlmError> {
+        let mut request = self.http.post(&self.endpoint).json(body);
         if let Some(key) = &self.api_key {
             request = request.bearer_auth(key);
         }
@@ -217,6 +274,9 @@ impl LlmClient {
         if let Some(err) = api_error(&value) {
             return Err(LlmError::Api(err));
         }
+        if let Some(usage) = usage_of(&value) {
+            self.meter.add(usage);
+        }
         value["choices"][0]["message"]["content"]
             .as_str()
             .map(str::to_owned)
@@ -230,25 +290,35 @@ impl LlmClient {
     ) -> Result<impl Stream<Item = Result<String, LlmError>> + Send + 'static, LlmError> {
         let body = Box::pin(self.send(messages, true).await?.bytes_stream());
         let state = (body, SseParser::default(), VecDeque::<String>::new(), false);
-        Ok(stream::unfold(state, |(mut body, mut parser, mut queue, mut done)| async move {
-            loop {
-                if let Some(data) = queue.pop_front() {
-                    match parse_delta(&data) {
-                        Ok(Delta::Done) => return None,
-                        Ok(Delta::Text(text)) => return Some((Ok(text), (body, parser, queue, done))),
-                        Ok(Delta::Empty) => continue,
-                        Err(e) => return Some((Err(e), (body, parser, VecDeque::new(), true))),
+        let meter = self.meter.clone();
+        Ok(stream::unfold(state, move |(mut body, mut parser, mut queue, mut done)| {
+            let meter = meter.clone();
+            async move {
+                loop {
+                    if let Some(data) = queue.pop_front() {
+                        let parsed = parse_chunk(&data).map(|(delta, usage)| {
+                            if let Some(usage) = usage {
+                                meter.add(usage);
+                            }
+                            delta
+                        });
+                        match parsed {
+                            Ok(Delta::Done) => return None,
+                            Ok(Delta::Text(text)) => return Some((Ok(text), (body, parser, queue, done))),
+                            Ok(Delta::Empty) => continue,
+                            Err(e) => return Some((Err(e), (body, parser, VecDeque::new(), true))),
+                        }
                     }
-                }
-                if done {
-                    return None;
-                }
-                match body.next().await {
-                    Some(Ok(bytes)) => queue.extend(parser.push(&bytes)),
-                    Some(Err(e)) => return Some((Err(e.into()), (body, parser, VecDeque::new(), true))),
-                    None => {
-                        queue.extend(parser.finish());
-                        done = true;
+                    if done {
+                        return None;
+                    }
+                    match body.next().await {
+                        Some(Ok(bytes)) => queue.extend(parser.push(&bytes)),
+                        Some(Err(e)) => return Some((Err(e.into()), (body, parser, VecDeque::new(), true))),
+                        None => {
+                            queue.extend(parser.finish());
+                            done = true;
+                        }
                     }
                 }
             }
@@ -316,20 +386,32 @@ pub enum Delta {
     Done,
 }
 
-/// Interprets a chat completions stream payload.
-pub fn parse_delta(data: &str) -> Result<Delta, LlmError> {
+/// Interprets a chat completions stream payload, with the token usage it reports, if any
+/// (usually the last chunk, sometimes alongside the last text).
+pub fn parse_chunk(data: &str) -> Result<(Delta, Option<TokenUsage>), LlmError> {
     let data = data.trim();
     if data == "[DONE]" {
-        return Ok(Delta::Done);
+        return Ok((Delta::Done, None));
     }
     let value: Value = serde_json::from_str(data).map_err(|e| LlmError::Decode(format!("{e}: {data}")))?;
     if let Some(err) = api_error(&value) {
         return Err(LlmError::Api(err));
     }
-    match value["choices"][0]["delta"]["content"].as_str() {
-        Some(text) if !text.is_empty() => Ok(Delta::Text(text.to_owned())),
-        _ => Ok(Delta::Empty),
-    }
+    let delta = match value["choices"][0]["delta"]["content"].as_str() {
+        Some(text) if !text.is_empty() => Delta::Text(text.to_owned()),
+        _ => Delta::Empty,
+    };
+    Ok((delta, usage_of(&value)))
+}
+
+/// The `usage` object of a response or chunk: `prompt_tokens` and
+/// `completion_tokens`. `null` (as in the chunks before the last) is none.
+fn usage_of(value: &Value) -> Option<TokenUsage> {
+    let usage = value.get("usage").filter(|u| u.is_object())?;
+    let count = |key: &str| usage.get(key).and_then(Value::as_u64);
+    let (input, output) = (count("prompt_tokens"), count("completion_tokens"));
+    (input.is_some() || output.is_some())
+        .then(|| TokenUsage { input_tokens: input.unwrap_or(0), output_tokens: output.unwrap_or(0) })
 }
 
 fn api_error(value: &Value) -> Option<String> {
@@ -485,6 +567,10 @@ mod tests {
 
     use super::*;
 
+    fn parse_delta(data: &str) -> Result<Delta, LlmError> {
+        parse_chunk(data).map(|(delta, _)| delta)
+    }
+
     fn chunk(text: &str) -> String {
         format!("data: {}\n\n", json!({ "choices": [{ "delta": { "content": text } }] }))
     }
@@ -538,6 +624,122 @@ mod tests {
             matches!(parse_delta(r#"{"error":{"message":"rate limited"}}"#), Err(LlmError::Api(m)) if m == "rate limited")
         );
         assert!(matches!(parse_delta("not json"), Err(LlmError::Decode(_))));
+    }
+
+    #[test]
+    fn usage_is_read_from_the_chunk_that_reports_it() {
+        let last = r#"{"choices":[],"usage":{"prompt_tokens":1200,"completion_tokens":80,"total_tokens":1280}}"#;
+        assert_eq!(
+            parse_chunk(last).unwrap(),
+            (Delta::Empty, Some(TokenUsage { input_tokens: 1200, output_tokens: 80 }))
+        );
+        // Some servers put it next to the last text; chunks before it say `null`.
+        let with_text = r#"{"choices":[{"delta":{"content":"x"}}],"usage":{"prompt_tokens":5,"completion_tokens":1}}"#;
+        assert_eq!(parse_chunk(with_text).unwrap().0, Delta::Text("x".into()));
+        assert_eq!(parse_chunk(with_text).unwrap().1, Some(TokenUsage { input_tokens: 5, output_tokens: 1 }));
+        assert_eq!(parse_chunk(r#"{"choices":[{"delta":{"content":"x"}}],"usage":null}"#).unwrap().1, None);
+        assert_eq!(parse_chunk(r#"{"choices":[],"usage":{}}"#).unwrap().1, None, "nothing counted");
+    }
+
+    #[test]
+    fn a_meter_adds_up_its_calls() {
+        let meter = Meter::default();
+        assert_eq!(meter.total(), None, "nothing reported is not zero");
+        meter.add(TokenUsage { input_tokens: 10, output_tokens: 1 });
+        let other = Meter::default();
+        other.add(TokenUsage { input_tokens: 5, output_tokens: 2 });
+        meter.absorb(&other);
+        meter.absorb(&Meter::default());
+        assert_eq!(meter.clone().total(), Some(TokenUsage { input_tokens: 15, output_tokens: 3 }));
+    }
+
+    /// A server that answers each connection with the next response, and
+    /// keeps the requests it got.
+    async fn scripted(responses: Vec<String>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = seen.clone();
+        tokio::spawn(async move {
+            for response in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0; 4096];
+                loop {
+                    let read = socket.read(&mut buffer).await.unwrap_or(0);
+                    request.extend_from_slice(&buffer[..read]);
+                    let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                    let complete = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+                        let length = head.lines().find_map(|l| l.strip_prefix("content-length: "));
+                        length.and_then(|l| l.trim().parse::<usize>().ok()).is_none_or(|l| body.len() >= l)
+                    });
+                    if read == 0 || complete {
+                        break;
+                    }
+                }
+                kept.lock().unwrap().push(String::from_utf8_lossy(&request).into_owned());
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        (url, seen)
+    }
+
+    fn http(status: &str, body: &str) -> String {
+        format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+    }
+
+    #[tokio::test]
+    async fn a_stream_asks_for_usage_and_counts_it() {
+        use futures_util::StreamExt;
+        let events = format!(
+            "{}data: {}\n\ndata: [DONE]\n\n",
+            chunk("hi"),
+            json!({ "choices": [], "usage": { "prompt_tokens": 42, "completion_tokens": 7 } })
+        );
+        let (url, seen) = scripted(vec![http("200 OK", &events)]).await;
+        let client = LlmClient::new(&provider(&url, None)).unwrap();
+        let texts: Vec<String> =
+            client.stream(&[Message::user("q")]).await.unwrap().map(Result::unwrap).collect().await;
+        assert_eq!(texts, ["hi"]);
+        assert_eq!(client.meter().total(), Some(TokenUsage { input_tokens: 42, output_tokens: 7 }));
+        assert!(seen.lock().unwrap()[0].contains(r#""stream_options":{"include_usage":true}"#));
+    }
+
+    #[tokio::test]
+    async fn a_server_that_rejects_stream_options_is_asked_again_without_them() {
+        use futures_util::StreamExt;
+        let refused = http(
+            "400 Bad Request",
+            r#"{"error":{"message":"Unrecognized request argument supplied: stream_options"}}"#,
+        );
+        let (url, seen) = scripted(vec![refused, http("200 OK", &format!("{}data: [DONE]\n\n", chunk("ok")))]).await;
+        let client = LlmClient::new(&provider(&url, None)).unwrap();
+        let texts: Vec<String> =
+            client.stream(&[Message::user("q")]).await.unwrap().map(Result::unwrap).collect().await;
+        assert_eq!(texts, ["ok"]);
+        assert_eq!(client.meter().total(), None, "that server reports no usage");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(!seen[1].contains("stream_options"), "{}", seen[1]);
+    }
+
+    #[tokio::test]
+    async fn other_bad_requests_are_not_retried() {
+        let (url, seen) = scripted(vec![http("400 Bad Request", "context length exceeded")]).await;
+        let client = LlmClient::new(&provider(&url, None)).unwrap();
+        assert!(matches!(client.stream(&[Message::user("q")]).await, Err(LlmError::Status { status: 400, .. })));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_whole_answer_counts_its_usage_and_sends_no_stream_options() {
+        let body = json!({ "choices": [{ "message": { "content": "all" } }], "usage": { "prompt_tokens": 3, "completion_tokens": 2 } });
+        let (url, seen) = scripted(vec![http("200 OK", &body.to_string())]).await;
+        let client = LlmClient::new(&provider(&url, None)).unwrap();
+        assert_eq!(client.complete(&[Message::user("q")]).await.unwrap(), "all");
+        assert_eq!(client.meter().total(), Some(TokenUsage { input_tokens: 3, output_tokens: 2 }));
+        assert!(!seen.lock().unwrap()[0].contains("stream_options"));
     }
 
     #[test]
