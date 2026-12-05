@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-05
+
 ### Added
 
 - Turns left out of the conversation history, because they are older than the last 12 or do not fit the history limit, are no longer dropped silently: the first message sent starts with a note such as `[8 earlier turns not included]`, paid from the history limit. A note of that form on the first turn a client sends (as `brok chat` adds once it drops turns) is read and added to the count (refs [#24](https://github.com/brokspace/brok-agent/issues/24)).
