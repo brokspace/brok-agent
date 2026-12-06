@@ -328,12 +328,38 @@ pub struct LlmConfig {
     pub roles: BTreeMap<String, String>,
 }
 
-/// An OpenAI-compatible chat completions endpoint.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+/// How a provider is reached.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    /// An OpenAI-compatible chat completions endpoint.
+    #[default]
+    Openai,
+    /// An agent CLI run as a subprocess (see [`crate::cli`]).
+    Cli,
+}
+
+/// A model: an OpenAI-compatible chat completions endpoint, or an agent CLI.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct LlmProvider {
-    /// Base URL up to and including `/v1`.
+    /// `openai` (the default) or `cli`.
+    #[serde(default)]
+    pub kind: ProviderKind,
+    /// Base URL up to and including `/v1` (`openai` only).
+    #[serde(default)]
     pub base_url: String,
-    /// Model name.
+    /// The agent CLI: `claude`, `codex`, `gemini` or `qwen` (`cli` only).
+    #[serde(default)]
+    pub command: Option<String>,
+    /// Absolute path of the CLI's executable, or of the folder holding it;
+    /// unset finds `command` on `PATH` (`cli` only).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Extra arguments put before the ones the agent adds (`cli` only).
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Model name; for a CLI, empty or `default` keeps the CLI's own.
+    #[serde(default)]
     pub model: String,
     /// Environment variable holding the API key.
     #[serde(default)]
@@ -350,9 +376,18 @@ pub struct LlmProvider {
 }
 
 impl LlmProvider {
+    /// Whether this provider is an agent CLI.
+    pub fn is_cli(&self) -> bool {
+        self.kind == ProviderKind::Cli
+    }
+
     /// Whether the model server is on this machine (a loopback address). The
-    /// URL is read the way the request will be sent.
+    /// URL is read the way the request will be sent. An agent CLI never is:
+    /// it talks to its hosted model, so it is never a local fallback.
     pub fn runs_here(&self) -> bool {
+        if self.is_cli() {
+            return false;
+        }
         reqwest::Url::parse(&self.base_url).ok().is_some_and(|url| {
             let host = url.host_str().unwrap_or_default().trim_start_matches('[').trim_end_matches(']');
             host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())

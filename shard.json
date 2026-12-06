@@ -19,7 +19,11 @@
     },
     "network": true,
     "process": [
-      "git"
+      "git",
+      "claude",
+      "codex",
+      "gemini",
+      "qwen"
     ],
     "env": [
       "*_API_KEY",

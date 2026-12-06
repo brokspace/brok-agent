@@ -1071,6 +1071,7 @@ pub(crate) mod tests {
             temperature: None,
             max_tokens: None,
             max_input_tokens: None,
+            ..Default::default()
         };
         let seen = Arc::new(std::sync::Mutex::new(String::new()));
         let kept = Arc::clone(&seen);
@@ -1170,6 +1171,7 @@ pub(crate) mod tests {
             temperature: None,
             max_tokens: None,
             max_input_tokens,
+            ..Default::default()
         };
         let budget = |settings: &AgentSettings, model, fallback| {
             tuned(settings, &provider(model), fallback).context.max_input_tokens
