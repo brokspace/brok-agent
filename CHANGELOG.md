@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Changed
+
+- The README explains the note that replaces turns left out of the history, and how `brok review --report --with-model` uses `agent:ask`.
+
 ## [0.9.0] - 2026-12-05
 
 ### Added
