@@ -6,9 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-06
+
+### Added
+
+- Named runs over `agent:run`: start a question under a name, list runs, pause them between steps, resume and stop them, with run and step events on `agent:run.event` (the step shape of [brok#152](https://github.com/brokspace/brok/issues/152)). At most `agents.max_concurrent` run at once (default: 2, on top of the four `agent:ask` places) and up to 64 more queue. A run paused between steps gives its place back, and a stopped run ends its answer with `agent:ask.error`. The manifest now subscribes to `agent:run` and publishes `agent:run.*` ([#123](https://github.com/brokspace/brok-agent/issues/123)).
+- Quick Skill sequences: a named run started with `skills` (one or an ordered list, up to 16) follows them in order, one step each (`skill-1`, `skill-2`, ..., with the skill's name in the step's new `skill` field). Each step gets the result of the one before it, fenced as data (left out when the question leaves no room); a step that fails partway is marked incomplete in the answer; a failed step pauses the run until it is resumed (next skill) or stopped, and a failed last step fails it. Same caps as a question (ADR 0022); a Quick Skill grants no permission ([#126](https://github.com/brokspace/brok-agent/issues/126)).
+- Agent CLIs as models: a provider with `kind: cli` (`command: claude | codex | gemini | qwen`, optional `path`, `model` and `args`, as in [brok#441](https://github.com/brokspace/brok/issues/441)) is run as a subprocess in the workspace root for questions, Quick Skills, workflows, named runs and reviews, with the prompt on stdin (secrets masked) and its output streamed as the answer. The CLI handles its own login: the agent never reads its credential files (a test checks the sources), and a failure reports the end of its stderr and its login command. Silence (600 s before the first output, 180 s after) stops it with a clear error; a CLI inside the workspace is refused, `BROK_*` variables are not passed on, and a CLI is never a local fallback. The CLI's own tools are turned off or made read-only (Claude Code `--tools ""`, Codex `--sandbox read-only`, Gemini CLI and Qwen Code in the `default` approval mode), `args` that could turn them back on are refused, and a stopped run or cancelled question stops the CLI and the processes it started at once. A provider missing `base_url` (or, for `kind: cli`, a known `command`) is refused when the config is read. The manifest's `permissions.process` now lists `claude`, `codex`, `gemini` and `qwen` ([#127](https://github.com/brokspace/brok-agent/issues/127)).
+
+### Changed
+
+- The README explains the note that replaces turns left out of the history, and how `brok review --report --with-model` uses `agent:ask`.
+
 ## [0.9.0] - 2026-12-05
 
 ### Added
+
+- Provider-reported token usage: each answer's `agent:ask.done` carries `usage` (input and output tokens, summed over the calls of a workflow), read from the provider's `usage` (requested with `stream_options.include_usage` when streaming, asked again without it if a server rejects the option) and logged as counts only. Needs brok-sdk 0.5 (refs [#23](https://github.com/brokspace/brok-agent/issues/23), [brok#71](https://github.com/brokspace/brok/issues/71)).
 
 - Turns left out of the conversation history, because they are older than the last 12 or do not fit the history limit, are no longer dropped silently: the first message sent starts with a note such as `[8 earlier turns not included]`, paid from the history limit. A note of that form on the first turn a client sends (as `brok chat` adds once it drops turns) is read and added to the count (refs [#24](https://github.com/brokspace/brok-agent/issues/24)).
 

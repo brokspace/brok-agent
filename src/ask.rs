@@ -15,7 +15,7 @@ use futures_util::{Stream, StreamExt};
 
 use crate::context::{Limit, MESSAGE_OVERHEAD_TOKENS, TokenUsage, deduplicate, estimate_tokens, prefer_modified};
 use crate::guardrails::{redact_secrets, validate_prompt};
-use crate::llm::{LlmClient, LlmError, Message, explain};
+use crate::llm::{LlmClient, LlmError, Message, Meter, explain};
 use crate::orchestrate::classifier::Service;
 use crate::orchestrate::routing::{Explicit, Recommendation, Role, Task, route};
 use crate::orchestrate::workflow::{self, Run};
@@ -113,10 +113,13 @@ fn retrieval_request(ask: &AskRequest, limit: usize, members: bool) -> SearchReq
     SearchRequest::new(retrieval_query(&ask.prompt, &ask.history)).limit(limit).scope(scope)
 }
 
+use crate::runs::StepKind;
+
 /// The files with uncommitted changes, kept current by the change tracker.
 pub type Dirty = std::sync::Arc<std::sync::RwLock<std::collections::BTreeSet<String>>>;
 
 /// Handles one `agent:ask` request, always ending with `done` or `error`.
+#[allow(clippy::too_many_arguments)]
 pub async fn handle(
     client: BrokClient,
     request: Event,
@@ -125,13 +128,99 @@ pub async fn handle(
     members: bool,
     dirty: Dirty,
     classifier: Classifier,
+    control: Option<crate::runs::Control>,
 ) {
-    let outcome = answer(&client, &request, &settings, &llm, members, &dirty, &classifier).await;
+    let outcome = answer(&client, &request, &settings, &llm, members, &dirty, &classifier, control.as_ref()).await;
+    conclude(&client, &request, control.as_ref(), outcome).await;
+}
+
+/// Runs the Quick Skills of a named run in order, one step each, then ends
+/// the answer like [`handle`]. Each skill gets the question and the result of
+/// the step before it; see [`crate::sequence`].
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_sequence(
+    client: BrokClient,
+    request: Event,
+    skills: Vec<SkillInvocation>,
+    settings: Arc<AgentSettings>,
+    llm: Arc<LlmConfig>,
+    members: bool,
+    dirty: Dirty,
+    classifier: Classifier,
+    control: crate::runs::Control,
+) {
+    let outcome = async {
+        let ask: AskRequest = request.decode().context("malformed agent:ask payload")?;
+        crate::sequence::run(&skills, &ask.prompt, &control, |index, skill, prompt| {
+            let (client, request, settings, llm, dirty, classifier) = (
+                client.clone(),
+                request.clone(),
+                Arc::clone(&settings),
+                Arc::clone(&llm),
+                Arc::clone(&dirty),
+                classifier.clone(),
+            );
+            let skill_name = skill.name.clone();
+            let ask = AskRequest { prompt, skill: Some(skill), ..ask.clone() };
+            async move {
+                let step = async {
+                    if index > 0 {
+                        client.reply(&request, &AskChunk { text: "\n\n".to_owned() }).await?;
+                    }
+                    let mut text = Some(String::new());
+                    let answered = answer_one(
+                        &client,
+                        &request,
+                        &settings,
+                        &llm,
+                        members,
+                        &dirty,
+                        &classifier,
+                        &ask,
+                        Steps::Quiet,
+                        &mut text,
+                    )
+                    .await;
+                    let text = text.unwrap_or_default();
+                    match answered {
+                        Ok(done) => anyhow::Ok((done, text)),
+                        Err(e) => {
+                            // Mark a section cut short so readers do not take it as complete.
+                            if !text.trim().is_empty() {
+                                let note = crate::sequence::failed_note(&skill_name);
+                                client.reply(&request, &AskChunk { text: note }).await?;
+                            }
+                            Err(e)
+                        }
+                    }
+                };
+                // Run events go to every subscriber: keep credentials out of the error.
+                step.await.map_err(|e| redact_secrets(&format!("{e:#}")).0)
+            }
+        })
+        .await
+        .map_err(anyhow::Error::msg)
+    }
+    .await;
+    conclude(&client, &request, Some(&control), outcome).await;
+}
+
+/// Ends a run (when there is one) and the answer stream with `done` or `error`.
+async fn conclude(
+    client: &BrokClient,
+    request: &Event,
+    control: Option<&crate::runs::Control>,
+    outcome: anyhow::Result<AskDone>,
+) {
+    if let Some(control) = control {
+        // Run events go to every subscriber: keep credentials out of the error.
+        control.finish(outcome.as_ref().map(|_| ()).map_err(|e| redact_secrets(&format!("{e:#}")).0)).await;
+    }
     let sent = match outcome {
-        Ok(done) => client.reply(&request, &done).await,
+        Ok(done) => client.reply(request, &done).await,
         Err(e) => {
             tracing::warn!(error = format!("{e:#}"), "ask failed");
-            client.reply(&request, &AskFailed { message: format!("{e:#}") }).await
+            client.reply(request, &AskFailed { message: format!("{e:#}") }).await
         }
     };
     if let Err(e) = sent {
@@ -146,6 +235,24 @@ pub async fn refuse_busy(client: BrokClient, request: Event) {
         tracing::warn!(error = %e, "cannot deliver the busy reply");
     }
 }
+
+/// Ends the answer stream of a stopped run with `agent:ask.error`, sent with
+/// the run id as correlation id like the rest of its answer.
+pub async fn end_stopped(client: &BrokClient, run: uuid::Uuid) {
+    let sent = match Event::from_payload(&AskFailed { message: STOPPED.to_owned() }) {
+        Ok(mut event) => {
+            event.correlation_id = Some(run);
+            client.publish(event).await.map_err(anyhow::Error::from)
+        }
+        Err(e) => Err(e.into()),
+    };
+    if let Err(e) = sent {
+        tracing::warn!(error = %e, "cannot end the answer of a stopped run");
+    }
+}
+
+/// The `agent:ask.error` message of a stopped run.
+pub const STOPPED: &str = "stopped";
 
 /// How the question is answered: what it asks for, else the setting. Only with
 /// orchestration on; asking for a workflow while it is off is an error, not a
@@ -218,6 +325,7 @@ fn choose_provider<'a>(
     Ok(llm.resolve(Some(decision.provider))?)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn answer(
     client: &BrokClient,
     request: &Event,
@@ -226,8 +334,42 @@ async fn answer(
     members: bool,
     dirty: &Dirty,
     classifier: &Classifier,
+    control: Option<&crate::runs::Control>,
 ) -> anyhow::Result<AskDone> {
     let ask: AskRequest = request.decode().context("malformed agent:ask payload")?;
+    let steps = Steps::Ask(control);
+    answer_one(client, request, settings, llm, members, dirty, classifier, &ask, steps, &mut None).await
+}
+
+/// How [`answer_one`] reports its stages.
+#[derive(Clone, Copy)]
+enum Steps<'a> {
+    /// A plain question or named run: `search`, then `model`.
+    Ask(Option<&'a crate::runs::Control>),
+    /// One Quick Skill of a sequence, which is a single step reported by the caller.
+    Quiet,
+}
+
+/// Answers `ask`, streaming it to `request`. When `collect` is set, the
+/// streamed text is also kept there (a skill sequence feeds it to the next step).
+#[allow(clippy::too_many_arguments)]
+async fn answer_one(
+    client: &BrokClient,
+    request: &Event,
+    settings: &AgentSettings,
+    llm: &LlmConfig,
+    members: bool,
+    dirty: &Dirty,
+    classifier: &Classifier,
+    ask: &AskRequest,
+    steps: Steps<'_>,
+    collect: &mut Option<String>,
+) -> anyhow::Result<AskDone> {
+    let ask = ask.clone();
+    let control = match steps {
+        Steps::Ask(control) => control,
+        Steps::Quiet => None,
+    };
     validate_prompt(&ask.prompt)?;
     let workflow = chosen_workflow(settings, &ask)?;
     let recommendation = recommend(settings, llm, &ask, classifier).await;
@@ -243,6 +385,9 @@ async fn answer(
 
     let limit = ask.context_chunks.unwrap_or(settings.context_chunks);
     let candidates = if adaptive { (limit * 2).min(64) } else { limit };
+    if let Some(control) = control {
+        control.step("search", StepKind::Read, "Search the workspace index").await;
+    }
     let mut hits = if candidates == 0 {
         Vec::new()
     } else {
@@ -269,6 +414,9 @@ async fn answer(
         provider,
         settings: tuned(settings, provider, true),
     });
+    if let Some(control) = control {
+        control.step("model", StepKind::Network, &format!("Ask {provider_name}")).await;
+    }
     let mut answer = if workflow != Workflow::Single {
         let run = Run { llm, settings, ask: &ask, hits: &hits, system: &system, workflow };
         workflow::run(&run).await?
@@ -277,10 +425,19 @@ async fn answer(
     };
     let mut delta = answer.first.take();
     while let Some(text) = delta {
-        client.reply(request, &AskChunk { text: text? }).await?;
+        let text = text?;
+        if let Some(collected) = collect.as_mut() {
+            collected.push_str(&text);
+        }
+        client.reply(request, &AskChunk { text }).await?;
         delta = answer.rest.next().await;
     }
-    Ok(AskDone { provider: answer.provider, model: answer.model, sources: answer.sources, steps: answer.steps })
+    // Read once the stream has ended: the provider reports usage last.
+    let usage = answer.usage.total();
+    if let Some(usage) = usage {
+        tracing::info!(input_tokens = usage.input_tokens, output_tokens = usage.output_tokens, "provider usage");
+    }
+    Ok(AskDone { provider: answer.provider, model: answer.model, sources: answer.sources, steps: answer.steps, usage })
 }
 
 /// Tokens a fallback model is given when nothing says how much it takes:
@@ -321,6 +478,9 @@ pub(crate) struct Opened {
     pub(crate) rest: Deltas,
     /// The model calls of a workflow; empty for a single answer.
     pub(crate) steps: Vec<RunStep>,
+    /// The tokens the provider reports, complete once `rest` has ended. A
+    /// workflow adds its earlier calls.
+    pub(crate) usage: Meter,
 }
 
 /// A prompt ready to send to one provider.
@@ -404,6 +564,7 @@ pub(crate) fn prepare(
 
 /// Sends a prepared prompt and waits for the answer to start.
 pub(crate) async fn start(prepared: Prepared) -> Result<Opened, LlmError> {
+    let usage = prepared.client.meter();
     let mut rest: Deltas = Box::pin(prepared.client.stream(&prepared.messages).await?);
     let first = match rest.next().await {
         Some(Err(error)) if error.out_of_quota() => return Err(error),
@@ -416,6 +577,7 @@ pub(crate) async fn start(prepared: Prepared) -> Result<Opened, LlmError> {
         first,
         rest,
         steps: Vec::new(),
+        usage,
     })
 }
 
@@ -909,6 +1071,7 @@ pub(crate) mod tests {
             temperature: None,
             max_tokens: None,
             max_input_tokens: None,
+            ..Default::default()
         };
         let seen = Arc::new(std::sync::Mutex::new(String::new()));
         let kept = Arc::clone(&seen);
@@ -1008,6 +1171,7 @@ pub(crate) mod tests {
             temperature: None,
             max_tokens: None,
             max_input_tokens,
+            ..Default::default()
         };
         let budget = |settings: &AgentSettings, model, fallback| {
             tuned(settings, &provider(model), fallback).context.max_input_tokens

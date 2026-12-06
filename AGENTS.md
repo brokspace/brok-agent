@@ -12,6 +12,8 @@ src/
   settings.rs    shard settings (shards.brok-agent.settings in brok.yml) and LLM routing
   tracker.rs     git based change tracking (root repo and submodules) -> file:changed
   queue.rs       admission of agent:ask: how many run and wait
+  runs.rs        named runs over agent:run: lifecycle, places, run and step events
+  sequence.rs    Quick Skill sequences: one run step per skill, in order
   watch.rs       file system events (notify): decides when the tracker scans; polling is the fallback
   review.rs      pre-indexation review -> review:result
   ask.rs         RAG answers: search via the index service, context assembly, streaming replies

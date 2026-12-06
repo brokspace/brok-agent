@@ -85,7 +85,7 @@ shards:
 | `max_context_chars` | `24000` | Context budget sent to the model, in characters. Used when `context.max_input_tokens` is unset. |
 | `context.max_input_tokens` | unset | Estimated tokens the whole prompt may use. Turns on token budgeting (below). |
 | `context.reserved_output_tokens` | unset | Sent as `max_tokens` when the provider sets none (token budgeting only). |
-| `context.max_history_tokens` | `1200` | Share of the budget for earlier turns: recent questions are kept first, long answers are shortened. |
+| `context.max_history_tokens` | `1200` | Share of the budget for earlier turns: recent questions are kept first, long answers are shortened. Turns left out are not dropped silently: the first message starts with a note such as `[8 earlier turns not included]`, and a note of that form sent by the client (as `brok chat` adds) is added to the count. |
 | `context.deduplicate` | `true` | Drop chunks overlapping a better ranked one (same file and lines, or same text). |
 | `context.adaptive_retrieval` | `true` | With a token budget, fetch twice the chunks and keep the best that fit. |
 | `context.prefer_modified` | `true` | With adaptive retrieval, rank chunks of the files you are changing (uncommitted) and their tests a little higher. A boost, not a jump: a clearly better hit elsewhere still wins. |
@@ -130,6 +130,46 @@ llm:
 API keys are **never** stored in `brok.yml`: a provider names the environment variable that holds its key
 (`api_key_env`). The shard manifest only lets `*_API_KEY`, `OPENAI_*` and proxy variables through.
 
+### Agent CLIs as models
+
+A provider with `kind: cli` is an installed agent CLI (Claude Code, Codex, Gemini CLI or Qwen Code), set up
+with `brok setup llm --cli <command>` ([brok#441](https://github.com/brokspace/brok/issues/441)). The agent
+runs it like brok does, for questions, Quick Skills, workflows, named runs and reviews:
+
+```yaml
+llm:
+  default: claude
+  providers:
+    claude: { kind: cli, command: claude, model: sonnet }
+    codex: { kind: cli, command: codex, path: /opt/codex/bin/codex, args: [] }
+```
+
+- `command` is `claude`, `codex`, `gemini` or `qwen`; `path` (absolute, a file or the folder holding it) wins over
+  `PATH`; `model` empty or `default` keeps the CLI's own. `args` may only hold `--verbose`, `--debug`, `--fallback-model`
+  and `--max-turns`; anything else (`--yolo`, `--dangerously-skip-permissions`, `--sandbox`, `-c`, ...) is refused.
+- The CLI runs as a subprocess in the workspace root, the prompt (context, history and question, secrets masked)
+  on stdin; what it prints is streamed as the answer. A CLI inside the workspace is refused, and `BROK_*`
+  variables (the bus token) are not passed on. The rest of the environment is, including unrelated `*_API_KEY`
+  variables.
+- **The CLI's own tools are off or read-only**, since brok's permissions do not cover them: Claude Code runs with
+  `--tools ""` and no MCP servers; Codex with `--sandbox read-only`; Gemini CLI and Qwen Code in the `default`
+  approval mode, where a non-interactive run cannot edit files or run commands. Codex, Gemini CLI and Qwen Code can
+  still read files in the workspace (`.env` included) beyond brok's `fs` grants: use Claude Code, or an
+  OpenAI-compatible provider, when that matters.
+- **The CLI handles its own login.** The agent never opens its credential or configuration files (a test looks
+  for their usual paths in the sources, a tripwire rather than a guarantee). When the CLI fails, the error carries the start and end of its stderr (or of its stdout when stderr is empty) and the command that starts its login
+  flow, for example `codex login`.
+- It must answer within 600 s and then never stay silent for more than 180 s; otherwise it is stopped and the
+  question fails with a clear error. A non-zero exit fails it too. When the answer is no longer wanted (a run is
+  stopped or paused, a question cancelled), the CLI and every process it started are stopped at once.
+- Each call is a whole CLI session: slow, and it uses the CLI's quota. Prefer a server for roles called often,
+  such as `review` and the classifier.
+- A CLI reports no token usage, is never "on this machine" (`local_only_roles`, `llm.fallback`), and a failure is
+  never handed to the fallback.
+- brok only hands the agent providers you approved (`brok trust`, which names the program, `path` and `args`), and a level never grants permissions. A per-shard
+  provider (`llm.roles` `shard:<name>`, [#122](https://github.com/brokspace/brok-agent/issues/122)) may name a CLI.
+  The manifest's `permissions.process` lists the four CLIs.
+
 ### Token budget
 
 Set `context.max_input_tokens` and the prompt is built to fit it: the system prompt, the skill,
@@ -140,8 +180,12 @@ crowds out the rest. Source references (`path:start-end`) are kept on every chun
 No tokenizer is bundled. The estimate is conservative (one token per 3 ASCII characters, one per other
 character), so it over-counts and a prompt that fits the estimate fits the model. Each answer logs the
 estimated tokens of every part (`prompt assembled`): counts only, never prompt or source text. Without
-`max_input_tokens` the character limits behave as before. Actual usage reported by the provider is not
-collected yet (it needs a field in the `agent:ask.done` payload of `brok-sdk`).
+`max_input_tokens` the character limits behave as before.
+
+The tokens the provider actually used are sent with each answer (`usage` in `agent:ask.done`: input
+and output tokens, summed over the calls of a workflow) and logged as `provider usage`, counts only.
+Streaming requests ask for them with `stream_options.include_usage`; a server that rejects that option
+is asked again without it, and an answer whose provider reports nothing has no `usage`.
 
 ```yaml
 shards:
@@ -166,8 +210,90 @@ shards:
 
 Payload types are defined in [`brok-sdk`](https://github.com/brokspace/brok-sdk).
 
-Four questions are answered at once and 28 more wait their turn. Beyond that the requester gets
+`agent:ask` is also how brok asks a model during a review: `brok review --report --with-model` sends one
+request with `context_chunks: 0`, no Quick Skill and no history, and asks for the `single` workflow when
+orchestration is on, so only the chosen provider receives the diff. brok never calls a model itself. What is
+sent where is in [Model review](https://github.com/brokspace/brok/blob/staging/docs/pr-intelligence/report.md#model-review).
+A per-shard provider (`llm.roles` with `shard:<name>`) is planned in
+[#122](https://github.com/brokspace/brok-agent/issues/122).
+
+Four `agent:ask` questions are answered at once and 28 more wait their turn. Beyond that the requester gets
 `agent:ask.error` saying the agent is busy, so a burst cannot start unbounded searches and model calls.
+
+### Named runs
+
+A named run answers one question like `agent:ask`, under a name you give, and can be listed, paused,
+resumed and stopped. It has the same caps as any question (ADR 0022) and grants no permission. At most
+`agents.max_concurrent` runs work at once (default: 2); up to 64 more wait, paused runs included, and a
+65th start is refused.
+
+Runs have their own places, apart from the four of `agent:ask`, so at most `4 + agents.max_concurrent`
+questions (6 by default) search and call models at the same time. Keep the sum within what your models
+serve, for example a local Ollama.
+
+```yaml
+shards:
+  brok-agent:
+    settings:
+      agents:
+        max_concurrent: 2
+```
+
+| Direction | Topic | Payload |
+|---|---|---|
+| subscribes | `agent:run` | `{ action: "start" \| "list" \| "stop" \| "pause" \| "resume", id?, name?, ask?, skills? }` |
+| replies | `agent:run.result` | `{ run? }` (start, stop, pause, resume), `{ runs }` (list, newest first) or `{ error }` |
+| publishes | `agent:run.event` | `{ type: "run", event, run }` or `{ type: "step", run_id, id, kind, label, skill?, state, duration_ms? }` |
+| publishes | `agent:ask.chunk` / `.done` / `.error` | the answer, with the run id as correlation id; a stopped run ends with `.error` `"stopped"` |
+
+`start` needs `name` (1 to 80 characters) and `ask` (an `AskRequest`); the others need `id`. A run is:
+
+```json
+{"id": "6f1c...", "name": "release notes", "state": "running", "created_at_ms": 1765000000000,
+ "started_at_ms": 1765000000100, "step": {"id": "search", "kind": "read", "label": "Search the workspace index", "state": "running"}}
+```
+
+`state` is `queued`, `running`, `paused`, `done`, `failed` or `stopped`; `ended_at_ms` and `error` appear
+when they apply. `event` is `queued`, `started`, `paused`, `resumed`, `finished`, `failed` or `stopped`.
+Steps (`search`, then `model`) use the shape of [brok#152](https://github.com/brokspace/brok/issues/152).
+These field names are stable: new fields may be added, none are renamed or removed without a major version.
+
+A pause takes effect before the next step: the current one finishes first, then the run gives its
+place back, so a paused run never holds up queued ones. Resumed, it queues again (`state: "queued"`) and
+`started` is published when it gets a place. A run paused while queued takes no place until resumed.
+Stopping cancels the run at once and frees its place; the step it was on ends `failed`, then `stopped`
+is published, and its answer stream ends with `agent:ask.error` `"stopped"`. Events are published in
+the order the changes happened.
+
+A step's `label` is an English fallback; clients show their own text by step `id` (`search`, `model`).
+A failed run's `error` has credentials removed, since every subscriber sees it.
+
+#### Quick Skill sequences
+
+A run can follow one Quick Skill or an ordered list of them: `start` with `skills`, a list of
+`{ name, instructions }` (as `ask.skill` of `brok skill run`; the client reads the skill files, the agent
+reads none). Each skill is one step, `skill-1`, `skill-2` and so on, with `kind: "network"`, the skill's
+name in `skill` and the label `Quick Skill <name>`; there are no `search` and `model` steps then.
+
+```json
+{"action": "start", "name": "release notes", "ask": {"prompt": "Write the notes for v1.2"},
+ "skills": [{"name": "plan", "instructions": "..."}, {"name": "write", "instructions": "..."}]}
+```
+
+Every step answers the question under its skill, with the result of the step before it appended (its
+end kept when it is too long for the 16,000 character prompt limit). All steps stream into the same
+answer, separated by a blank line; `agent:ask.done` comes from the last step, with `usage` summed over
+the steps. A failed step pauses the run, with the reason in `error`: `resume` goes on with the next skill
+(carrying the last good result), `stop` ends the run. A failed last step fails the run. Pause and stop
+work between skills as between any steps.
+
+A run follows at most 16 Quick Skills; give either `skills` or `ask.skill`, not both. Each step has the
+caps of one question (ADR 0022). A Quick Skill only steers the model: it grants no permission, whatever
+the level, and runs no tools.
+
+`agent:run` has no owners: any client on the local bus can list every run and pause or stop any of
+them, as with every topic on the bus. The last 50 ended runs stay in the list; runs live in memory and
+end with the agent.
 
 ## Guardrails
 

@@ -29,6 +29,9 @@ pub enum SettingsError {
     /// No provider is configured at all.
     #[error("no LLM provider configured (add one under llm.providers in brok.yml)")]
     NoProviders,
+    /// A provider misses what its kind needs.
+    #[error("LLM provider `{0}` in brok.yml: {1}")]
+    BadProvider(String, &'static str),
 }
 
 /// Settings of the agent shard.
@@ -64,6 +67,27 @@ pub struct AgentSettings {
     pub system_prompt: Option<String>,
     /// Choosing models by role (ADR 0022).
     pub orchestration: OrchestrationSettings,
+    /// Named runs (`agent:run`).
+    pub agents: AgentsSettings,
+}
+
+/// Named runs working at once unless `agents.max_concurrent` says otherwise.
+pub const DEFAULT_MAX_CONCURRENT_RUNS: usize = 2;
+
+/// Named Brok Agent runs started over `agent:run`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct AgentsSettings {
+    /// Runs working at the same time; more wait in the queue. 0 is read as 1.
+    /// This is on top of the four `agent:ask` questions answered at once, so
+    /// the default stays small: a local model serves few calls at a time.
+    pub max_concurrent: usize,
+}
+
+impl Default for AgentsSettings {
+    fn default() -> Self {
+        Self { max_concurrent: DEFAULT_MAX_CONCURRENT_RUNS }
+    }
 }
 
 impl Default for AgentSettings {
@@ -81,6 +105,7 @@ impl Default for AgentSettings {
             review: ReviewSettings::default(),
             system_prompt: None,
             orchestration: OrchestrationSettings::default(),
+            agents: AgentsSettings::default(),
         }
     }
 }
@@ -306,12 +331,38 @@ pub struct LlmConfig {
     pub roles: BTreeMap<String, String>,
 }
 
-/// An OpenAI-compatible chat completions endpoint.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+/// How a provider is reached.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    /// An OpenAI-compatible chat completions endpoint.
+    #[default]
+    Openai,
+    /// An agent CLI run as a subprocess (see [`crate::cli`]).
+    Cli,
+}
+
+/// A model: an OpenAI-compatible chat completions endpoint, or an agent CLI.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct LlmProvider {
-    /// Base URL up to and including `/v1`.
+    /// `openai` (the default) or `cli`.
+    #[serde(default)]
+    pub kind: ProviderKind,
+    /// Base URL up to and including `/v1` (`openai` only).
+    #[serde(default)]
     pub base_url: String,
-    /// Model name.
+    /// The agent CLI: `claude`, `codex`, `gemini` or `qwen` (`cli` only).
+    #[serde(default)]
+    pub command: Option<String>,
+    /// Absolute path of the CLI's executable, or of the folder holding it;
+    /// unset finds `command` on `PATH` (`cli` only).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Extra arguments put before the ones the agent adds (`cli` only).
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Model name; for a CLI, empty or `default` keeps the CLI's own.
+    #[serde(default)]
     pub model: String,
     /// Environment variable holding the API key.
     #[serde(default)]
@@ -328,9 +379,18 @@ pub struct LlmProvider {
 }
 
 impl LlmProvider {
+    /// Whether this provider is an agent CLI.
+    pub fn is_cli(&self) -> bool {
+        self.kind == ProviderKind::Cli
+    }
+
     /// Whether the model server is on this machine (a loopback address). The
-    /// URL is read the way the request will be sent.
+    /// URL is read the way the request will be sent. An agent CLI never is:
+    /// it talks to its hosted model, so it is never a local fallback.
     pub fn runs_here(&self) -> bool {
+        if self.is_cli() {
+            return false;
+        }
         reqwest::Url::parse(&self.base_url).ok().is_some_and(|url| {
             let host = url.host_str().unwrap_or_default().trim_start_matches('[').trim_end_matches(']');
             host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
@@ -341,7 +401,20 @@ impl LlmProvider {
 impl LlmConfig {
     /// Parses the routing table; `null` yields an empty table.
     pub fn from_value(value: &Value) -> Result<Self, SettingsError> {
-        parse(value, "llm")
+        let config: Self = parse(value, "llm")?;
+        for (name, provider) in &config.providers {
+            let problem = match provider.kind {
+                ProviderKind::Openai if provider.base_url.trim().is_empty() => Some("set `base_url`"),
+                ProviderKind::Cli if provider.command.as_deref().and_then(crate::cli::spec).is_none() => {
+                    Some("set `command` to claude, codex, gemini or qwen")
+                }
+                _ => None,
+            };
+            if let Some(problem) = problem {
+                return Err(SettingsError::BadProvider(name.clone(), problem));
+            }
+        }
+        Ok(config)
     }
 
     /// The provider that may answer instead of `name`. Only one on this
@@ -379,6 +452,15 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_provider_without_what_its_kind_needs_is_refused() {
+        let error = LlmConfig::from_value(&json!({ "providers": { "a": { "model": "m" } } })).unwrap_err();
+        assert!(error.to_string().contains("`a`") && error.to_string().contains("base_url"), "{error}");
+        let error = LlmConfig::from_value(&json!({ "providers": { "c": { "kind": "cli" } } })).unwrap_err();
+        assert!(error.to_string().contains("`command`"), "{error}");
+        assert!(LlmConfig::from_value(&json!({ "providers": { "c": { "kind": "cli", "command": "codex" } } })).is_ok());
+    }
 
     #[test]
     fn null_settings_are_defaults() {
