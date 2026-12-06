@@ -6,10 +6,15 @@
 //! prompt to its stdin and streams what it prints to stdout as the answer.
 //! The CLI handles its own login: the agent never opens its credential or
 //! configuration files, and only names the command that starts the CLI's
-//! login flow when it fails. The CLI runs under the same trust and consent
-//! rules as the agent: brok hands over only providers the user approved, the
+//! login flow when it fails. brok hands over only providers the user approved
+//! with `brok trust` (the approval names the program, `path` and `args`), the
 //! executable must be outside the workspace, the bus token is not passed on,
 //! and the prompt goes through [`crate::guardrails::redact_secrets`].
+//!
+//! A CLI is a whole agent with tools of its own, which brok's permissions do
+//! not cover. The agent turns them off, or limits them to reading, with each
+//! CLI's own flags ([`arguments`]), and refuses `args` that could turn them
+//! back on ([`check_args`]).
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -32,14 +37,16 @@ pub struct Spec {
     pub name: &'static str,
     /// The command that starts the CLI's own login flow.
     pub login: &'static str,
+    /// What to do once it runs.
+    pub login_hint: &'static str,
 }
 
 /// The CLIs brok supports, the same list as brok's.
 pub const KNOWN: [Spec; 4] = [
-    Spec { id: "claude", name: "Claude Code", login: "claude" },
-    Spec { id: "codex", name: "Codex", login: "codex login" },
-    Spec { id: "gemini", name: "Gemini CLI", login: "gemini" },
-    Spec { id: "qwen", name: "Qwen Code", login: "qwen" },
+    Spec { id: "claude", name: "Claude Code", login: "claude", login_hint: " and type `/login`" },
+    Spec { id: "codex", name: "Codex", login: "codex login", login_hint: "" },
+    Spec { id: "gemini", name: "Gemini CLI", login: "gemini", login_hint: " and follow its login prompt" },
+    Spec { id: "qwen", name: "Qwen Code", login: "qwen", login_hint: " and follow its login prompt" },
 ];
 
 /// The CLI called `id`, if brok knows it.
@@ -62,6 +69,12 @@ pub const LIMITS: Limits = Limits { first_output: Duration::from_secs(600), idle
 /// Bytes of stderr kept for the error message.
 const STDERR_TAIL: usize = 8 * 1024;
 
+/// Bytes of stdout kept for the error message.
+const OUTPUT_TAIL: usize = 4 * 1024;
+
+/// Lines kept from each end of an error output.
+const EXCERPT_LINES: usize = 5;
+
 /// Largest answer taken from a CLI.
 const MAX_ANSWER: usize = 4 << 20;
 
@@ -81,15 +94,37 @@ fn fail(message: impl Into<String>) -> LlmError {
     LlmError::Cli(message.into())
 }
 
+/// Short instruction Gemini CLI and Qwen Code get as `--prompt`: they add it
+/// after what they read on stdin, and it makes them answer one prompt and
+/// exit whether or not they think a terminal is attached.
+const STDIN_PROMPT: &str = "Answer the request above.";
+
 /// The arguments that make each CLI answer one prompt read from stdin and
-/// print the answer as plain text. An empty `model` (or `default`) keeps the
-/// CLI's own default. Same as brok's, so both run a CLI the same way.
+/// print the answer as plain text, with its tools off or read-only. An empty
+/// `model` (or `default`) keeps the CLI's own default.
+///
+/// - Claude Code: no tools at all (`--tools ""`) and no MCP servers.
+/// - Codex: its read-only sandbox (no commands that write, no network).
+/// - Gemini CLI, Qwen Code: the `default` approval mode, in which a
+///   non-interactive run has no tool that edits files or runs commands.
+///
+/// Codex, Gemini CLI and Qwen Code can still read files in the workspace.
 pub fn arguments(id: &str, model: &str) -> Vec<String> {
     let model = Some(model.trim()).filter(|m| !m.is_empty() && *m != "default");
+    let owned = |list: &[&str]| list.iter().map(|a| (*a).to_owned()).collect::<Vec<String>>();
     let mut args: Vec<String> = match id {
-        "claude" => vec!["-p".into(), "--output-format".into(), "text".into()],
-        "codex" => vec!["exec".into(), "--skip-git-repo-check".into()],
-        _ => Vec::new(),
+        "claude" => owned(&[
+            "-p",
+            "--output-format",
+            "text",
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--permission-mode",
+            "default",
+        ]),
+        "codex" => owned(&["exec", "--skip-git-repo-check", "--sandbox", "read-only"]),
+        _ => owned(&["--approval-mode", "default", "--prompt", STDIN_PROMPT]),
     };
     if let Some(model) = model {
         args.push(if id == "codex" { "-m" } else { "--model" }.into());
@@ -187,6 +222,37 @@ fn outside_workspace(program: &Path, cwd: &Path) -> Result<(), LlmError> {
     Ok(())
 }
 
+/// Arguments `args` may hold, with whether each takes a value. Anything else
+/// is refused: a flag such as `--dangerously-skip-permissions`, `--yolo`,
+/// `--sandbox` or `-c` would give the CLI back the tools the agent turns off.
+const ALLOWED_ARGS: [(&str, bool); 4] =
+    [("--verbose", false), ("--debug", false), ("--fallback-model", true), ("--max-turns", true)];
+
+/// Fails on an argument of `args` outside [`ALLOWED_ARGS`].
+pub fn check_args(args: &[String]) -> Result<(), LlmError> {
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, _)) => (flag, true),
+            None => (arg.as_str(), false),
+        };
+        match ALLOWED_ARGS.iter().find(|(name, _)| *name == flag) {
+            Some((_, true)) if !inline => {
+                rest.next();
+            }
+            Some(_) => {}
+            None => {
+                let allowed: Vec<&str> = ALLOWED_ARGS.iter().map(|(name, _)| *name).collect();
+                return Err(fail(format!(
+                    "`args` may not hold `{arg}`: brok-agent keeps the CLI's tools off, and allows only {}",
+                    allowed.join(", ")
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Starts the CLI of `provider` with `prompt` on stdin. The answer arrives
 /// as text pieces; a failure (non-zero exit, silence, missing CLI) ends the
 /// stream with an [`LlmError::Cli`] that says what to do.
@@ -199,6 +265,7 @@ pub fn stream(
     let spec = spec(id).ok_or_else(|| {
         fail(format!("`{id}` is not a known agent CLI (use claude, codex, gemini or qwen as `command`)"))
     })?;
+    check_args(&provider.args)?;
     let cwd = workspace();
     let program = executable(provider)?;
     outside_workspace(&program, &cwd)?;
@@ -211,6 +278,9 @@ pub fn stream(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // Its own process group, so a stop reaches what it started too.
+    #[cfg(unix)]
+    command.process_group(0);
     // The bus token and the runtime's own variables are for the agent only.
     for (name, _) in std::env::vars_os() {
         if private_variable(&name.to_string_lossy()) {
@@ -271,10 +341,20 @@ async fn drive(
     let mut stdout = child.stdout.take().ok_or_else(|| fail("no stdout"))?;
     let mut written = 0usize;
     let mut pending: Vec<u8> = Vec::new();
+    // The end of stdout, for the error when stderr says nothing.
+    let mut last_output: Vec<u8> = Vec::new();
     let mut buffer = [0u8; 4096];
     loop {
         let wait = if written == 0 { limits.first_output } else { limits.idle };
-        let read = match tokio::time::timeout(wait, stdout.read(&mut buffer)).await {
+        let read = tokio::select! {
+            read = tokio::time::timeout(wait, stdout.read(&mut buffer)) => read,
+            () = sender.closed() => {
+                // Nobody reads the answer any more (stopped, paused, cancelled).
+                kill_tree(&mut child).await;
+                return Ok(());
+            }
+        };
+        let read = match read {
             Ok(Ok(read)) => read,
             Ok(Err(e)) => {
                 kill_tree(&mut child).await;
@@ -293,6 +373,10 @@ async fn drive(
             return Err(fail(format!("{} wrote more than {} MiB: stopped it", spec.name, MAX_ANSWER >> 20)));
         }
         pending.extend_from_slice(&buffer[..read]);
+        last_output.extend_from_slice(&buffer[..read]);
+        if last_output.len() > OUTPUT_TAIL {
+            last_output.drain(..last_output.len() - OUTPUT_TAIL);
+        }
         // Hand on whole UTF-8 characters only.
         let valid = match std::str::from_utf8(&pending) {
             Ok(_) => pending.len(),
@@ -329,12 +413,12 @@ async fn drive(
         return Ok(());
     }
     let errors = errors.await.unwrap_or_default();
-    let lines: Vec<&str> = errors.lines().filter(|l| !l.trim().is_empty()).collect();
-    let tail = lines[lines.len().saturating_sub(5)..].join("\n");
+    let errors = if errors.trim().is_empty() { String::from_utf8_lossy(&last_output).into_owned() } else { errors };
+    let tail = excerpt(&errors);
     let login = if looks_like_login(&tail) {
-        format!(". Run `{}` in a terminal to log in", spec.login)
+        format!(". Run `{}` in a terminal{} to log in", spec.login, spec.login_hint)
     } else {
-        format!(". If you are not logged in, run `{}` in a terminal", spec.login)
+        format!(". If you are not logged in, run `{}` in a terminal{}", spec.login, spec.login_hint)
     };
     let (tail, _) = crate::guardrails::redact_secrets(&tail);
     Err(fail(format!(
@@ -344,16 +428,41 @@ async fn drive(
     )))
 }
 
+/// The first and last lines of an error output: a CLI often says what went
+/// wrong first and prints a stack trace after it.
+fn excerpt(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.len() <= EXCERPT_LINES * 2 {
+        return lines.join("\n");
+    }
+    let skipped = lines.len() - EXCERPT_LINES * 2;
+    format!(
+        "{}\n[{skipped} more lines]\n{}",
+        lines[..EXCERPT_LINES].join("\n"),
+        lines[lines.len() - EXCERPT_LINES..].join("\n")
+    )
+}
+
 /// Whether the CLI's error output is about logging in.
 fn looks_like_login(stderr: &str) -> bool {
     let text = stderr.to_ascii_lowercase();
-    ["login", "log in", "logged in", "authenticat", "unauthorized", "api key", "credentials"]
+    ["login", "log in", "logged in", "not authenticated", "authentication", "unauthorized", "sign in"]
         .iter()
         .any(|word| text.contains(word))
 }
 
-/// Stops the CLI and, on Windows, the processes it started.
+/// Stops the CLI and the processes it started (its process group on Unix,
+/// its process tree on Windows).
 async fn kill_tree(child: &mut Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        let _ = Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
     #[cfg(windows)]
     if let Some(pid) = child.id() {
         let _ = Command::new("taskkill")
@@ -396,10 +505,66 @@ mod tests {
 
     #[test]
     fn each_cli_reads_the_prompt_from_stdin() {
-        assert_eq!(arguments("claude", "opus"), ["-p", "--output-format", "text", "--model", "opus"]);
-        assert_eq!(arguments("codex", ""), ["exec", "--skip-git-repo-check", "-"]);
-        assert_eq!(arguments("codex", "o3"), ["exec", "--skip-git-repo-check", "-m", "o3", "-"]);
-        assert_eq!(arguments("gemini", "default"), Vec::<String>::new());
+        assert_eq!(
+            arguments("claude", "opus"),
+            [
+                "-p",
+                "--output-format",
+                "text",
+                "--tools",
+                "",
+                "--strict-mcp-config",
+                "--permission-mode",
+                "default",
+                "--model",
+                "opus"
+            ]
+        );
+        assert_eq!(arguments("codex", ""), ["exec", "--skip-git-repo-check", "--sandbox", "read-only", "-"]);
+        assert_eq!(
+            arguments("codex", "o3"),
+            ["exec", "--skip-git-repo-check", "--sandbox", "read-only", "-m", "o3", "-"]
+        );
+        assert_eq!(arguments("gemini", "default"), ["--approval-mode", "default", "--prompt", STDIN_PROMPT]);
+    }
+
+    #[test]
+    fn args_that_turn_tools_back_on_are_refused() {
+        let args = |list: &[&str]| list.iter().map(|a| (*a).to_owned()).collect::<Vec<String>>();
+        assert!(check_args(&args(&["--verbose", "--max-turns", "3", "--fallback-model=haiku"])).is_ok());
+        for bad in [
+            "--dangerously-skip-permissions",
+            "--yolo",
+            "-y",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "-c",
+            "--sandbox=danger-full-access",
+            "--allowedTools",
+            "--add-dir",
+        ] {
+            let error = check_args(&args(&["--verbose", bad])).unwrap_err().to_string();
+            assert!(error.contains(bad), "{error}");
+        }
+        // A value is never read as a flag of its own, and a flag never as a value.
+        assert!(check_args(&args(&["--max-turns", "--yolo"])).is_ok());
+        let error = stream(
+            &LlmProvider { args: args(&["--yolo"]), ..provider("gemini", Path::new("/bin/sh")) },
+            String::new(),
+            QUICK,
+        )
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("--yolo"), "{error}");
+    }
+
+    #[test]
+    fn a_long_error_keeps_its_start_and_end() {
+        let text: String = (1..=30).map(|n| format!("line {n}\n")).collect();
+        let short = excerpt(&text);
+        assert!(short.starts_with("line 1\n") && short.ends_with("line 30"), "{short}");
+        assert!(short.contains("[20 more lines]") && !short.contains("line 6\n"), "{short}");
+        assert!(!looks_like_login("invalid API key format in args"));
+        assert!(looks_like_login("Error: not logged in"));
     }
 
     #[test]
@@ -460,7 +625,11 @@ mod tests {
             with_model.model = "sonnet".into();
             with_model.args = vec!["--verbose".into()];
             let answer = collect(&with_model, "hello there", QUICK).await.unwrap();
-            assert_eq!(answer, "args: --verbose -p --output-format text --model sonnet\nhello there");
+            assert_eq!(
+                answer,
+                "args: --verbose -p --output-format text --tools  --strict-mcp-config --permission-mode default \
+                 --model sonnet\nhello there"
+            );
         }
 
         #[tokio::test]
@@ -479,6 +648,36 @@ mod tests {
             let cli = script(dir.path(), "claude", "echo 'unknown model: nope' >&2; exit 1");
             let error = collect(&provider("claude", &cli), "q", QUICK).await.unwrap_err().to_string();
             assert!(error.contains("unknown model") && error.contains("If you are not logged in"), "{error}");
+            assert!(error.contains("type `/login`"), "{error}");
+        }
+
+        #[tokio::test]
+        async fn a_failure_printed_on_stdout_is_kept() {
+            let dir = tempfile::tempdir().unwrap();
+            let cli = script(dir.path(), "codex", "echo 'model o9 does not exist'; exit 2");
+            let error = collect(&provider("codex", &cli), "q", QUICK).await.unwrap_err().to_string();
+            assert!(error.contains("model o9 does not exist"), "{error}");
+        }
+
+        #[tokio::test]
+        async fn a_stopped_reader_stops_the_cli_and_its_children() {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("child.pid");
+            let body = format!("sleep 60 & echo $! > {}; echo start; wait", marker.display());
+            let cli = script(dir.path(), "claude", &body);
+            let mut pieces = Box::pin(stream(&provider("claude", &cli), "q".into(), LIMITS).unwrap());
+            assert_eq!(pieces.next().await.unwrap().unwrap(), "start\n");
+            drop(pieces);
+            let pid = std::fs::read_to_string(&marker).unwrap().trim().to_owned();
+            let started = std::time::Instant::now();
+            while started.elapsed() < Duration::from_secs(5) {
+                let alive = std::process::Command::new("kill").args(["-0", &pid]).status().unwrap().success();
+                if !alive {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("the CLI's child {pid} still runs after the reader went away");
         }
 
         #[tokio::test]

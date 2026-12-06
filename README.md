@@ -145,18 +145,28 @@ llm:
 ```
 
 - `command` is `claude`, `codex`, `gemini` or `qwen`; `path` (absolute, a file or the folder holding it) wins over
-  `PATH`; `model` empty or `default` keeps the CLI's own; `args` go before the ones the agent adds.
+  `PATH`; `model` empty or `default` keeps the CLI's own. `args` may only hold `--verbose`, `--debug`, `--fallback-model`
+  and `--max-turns`; anything else (`--yolo`, `--dangerously-skip-permissions`, `--sandbox`, `-c`, ...) is refused.
 - The CLI runs as a subprocess in the workspace root, the prompt (context, history and question, secrets masked)
   on stdin; what it prints is streamed as the answer. A CLI inside the workspace is refused, and `BROK_*`
-  variables (the bus token) are not passed on.
-- **The CLI handles its own login.** The agent never opens its credential or configuration files (a test checks
-  the sources). When the CLI fails, the error carries the end of its stderr and the command that starts its login
+  variables (the bus token) are not passed on. The rest of the environment is, including unrelated `*_API_KEY`
+  variables.
+- **The CLI's own tools are off or read-only**, since brok's permissions do not cover them: Claude Code runs with
+  `--tools ""` and no MCP servers; Codex with `--sandbox read-only`; Gemini CLI and Qwen Code in the `default`
+  approval mode, where a non-interactive run cannot edit files or run commands. Codex, Gemini CLI and Qwen Code can
+  still read files in the workspace (`.env` included) beyond brok's `fs` grants: use Claude Code, or an
+  OpenAI-compatible provider, when that matters.
+- **The CLI handles its own login.** The agent never opens its credential or configuration files (a test looks
+  for their usual paths in the sources, a tripwire rather than a guarantee). When the CLI fails, the error carries the start and end of its stderr (or of its stdout when stderr is empty) and the command that starts its login
   flow, for example `codex login`.
 - It must answer within 600 s and then never stay silent for more than 180 s; otherwise it is stopped and the
-  question fails with a clear error. A non-zero exit fails it too.
+  question fails with a clear error. A non-zero exit fails it too. When the answer is no longer wanted (a run is
+  stopped or paused, a question cancelled), the CLI and every process it started are stopped at once.
+- Each call is a whole CLI session: slow, and it uses the CLI's quota. Prefer a server for roles called often,
+  such as `review` and the classifier.
 - A CLI reports no token usage, is never "on this machine" (`local_only_roles`, `llm.fallback`), and a failure is
   never handed to the fallback.
-- brok only hands the agent providers you approved (`brok trust`), and a level never grants permissions. A per-shard
+- brok only hands the agent providers you approved (`brok trust`, which names the program, `path` and `args`), and a level never grants permissions. A per-shard
   provider (`llm.roles` `shard:<name>`, [#122](https://github.com/brokspace/brok-agent/issues/122)) may name a CLI.
   The manifest's `permissions.process` lists the four CLIs.
 

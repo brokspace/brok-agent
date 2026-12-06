@@ -29,6 +29,9 @@ pub enum SettingsError {
     /// No provider is configured at all.
     #[error("no LLM provider configured (add one under llm.providers in brok.yml)")]
     NoProviders,
+    /// A provider misses what its kind needs.
+    #[error("LLM provider `{0}` in brok.yml: {1}")]
+    BadProvider(String, &'static str),
 }
 
 /// Settings of the agent shard.
@@ -398,7 +401,20 @@ impl LlmProvider {
 impl LlmConfig {
     /// Parses the routing table; `null` yields an empty table.
     pub fn from_value(value: &Value) -> Result<Self, SettingsError> {
-        parse(value, "llm")
+        let config: Self = parse(value, "llm")?;
+        for (name, provider) in &config.providers {
+            let problem = match provider.kind {
+                ProviderKind::Openai if provider.base_url.trim().is_empty() => Some("set `base_url`"),
+                ProviderKind::Cli if provider.command.as_deref().and_then(crate::cli::spec).is_none() => {
+                    Some("set `command` to claude, codex, gemini or qwen")
+                }
+                _ => None,
+            };
+            if let Some(problem) = problem {
+                return Err(SettingsError::BadProvider(name.clone(), problem));
+            }
+        }
+        Ok(config)
     }
 
     /// The provider that may answer instead of `name`. Only one on this
@@ -436,6 +452,15 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_provider_without_what_its_kind_needs_is_refused() {
+        let error = LlmConfig::from_value(&json!({ "providers": { "a": { "model": "m" } } })).unwrap_err();
+        assert!(error.to_string().contains("`a`") && error.to_string().contains("base_url"), "{error}");
+        let error = LlmConfig::from_value(&json!({ "providers": { "c": { "kind": "cli" } } })).unwrap_err();
+        assert!(error.to_string().contains("`command`"), "{error}");
+        assert!(LlmConfig::from_value(&json!({ "providers": { "c": { "kind": "cli", "command": "codex" } } })).is_ok());
+    }
 
     #[test]
     fn null_settings_are_defaults() {
