@@ -16,7 +16,7 @@ use futures_util::future::join_all;
 
 use super::routing::{Explicit, Role, Task, route};
 use crate::ask::{Opened, Prepared, Target, prepare, start, tuned};
-use crate::llm::explain;
+use crate::llm::{Meter, explain};
 use crate::settings::{AgentSettings, LlmConfig, Workflow};
 
 /// What a workflow needs to run one question.
@@ -110,6 +110,7 @@ async fn review(run: &Run<'_>) -> anyhow::Result<Opened> {
 
     let prepared = prepare(&drafter, run.system, run.ask, run.hits)?;
     let sources = prepared.sources.clone();
+    let drafted_usage = prepared.client.meter();
     let draft = collect(&drafter, prepared, wait).await?;
     tracing::info!(provider = drafter.name, "draft written");
 
@@ -120,6 +121,7 @@ async fn review(run: &Run<'_>) -> anyhow::Result<Opened> {
     match start(prepare(&reviewer, REVIEW_SYSTEM, &step, run.hits)?).await {
         Ok(mut opened) => {
             opened.steps = vec![drafted, record(Role::Reviewer, &reviewer, true)];
+            opened.usage.absorb(&drafted_usage);
             Ok(opened)
         }
         Err(e) => {
@@ -131,6 +133,7 @@ async fn review(run: &Run<'_>) -> anyhow::Result<Opened> {
             );
             let mut opened = unreviewed(&drafter, draft, sources, &explain(&e, reviewer.name, reviewer.provider));
             opened.steps = vec![drafted, record(Role::Reviewer, &reviewer, false)];
+            opened.usage = drafted_usage;
             Ok(opened)
         }
     }
@@ -146,6 +149,7 @@ fn unreviewed(drafter: &Target<'_>, draft: String, sources: Vec<SourceRef>, why:
         first: Some(Ok(format!("{note}{draft}"))),
         rest: Box::pin(futures_util::stream::empty()),
         steps: Vec::new(),
+        usage: Meter::default(),
     }
 }
 
@@ -168,9 +172,17 @@ async fn panel(run: &Run<'_>) -> anyhow::Result<Opened> {
     let synthesizer = target(run, Role::Synthesizer)?;
     let wait = timeout(run);
 
-    let asked = members.iter().map(|(_, member)| async move {
-        let prepared = prepare(member, run.system, run.ask, run.hits)?;
-        collect(member, prepared, wait).await
+    // Every member's usage counts, including those whose answer is left out.
+    let usage = Meter::default();
+    let asked = members.iter().map(|(_, member)| {
+        let usage = usage.clone();
+        async move {
+            let prepared = prepare(member, run.system, run.ask, run.hits)?;
+            let meter = prepared.client.meter();
+            let answer = collect(member, prepared, wait).await;
+            usage.absorb(&meter);
+            answer
+        }
     });
     let mut answers = Vec::new();
     let mut steps = Vec::new();
@@ -194,6 +206,7 @@ async fn panel(run: &Run<'_>) -> anyhow::Result<Opened> {
         .map_err(|e| anyhow::anyhow!(explain(&e, synthesizer.name, synthesizer.provider)))?;
     steps.push(record(Role::Synthesizer, &synthesizer, true));
     opened.steps = steps;
+    opened.usage.absorb(&usage);
     Ok(opened)
 }
 
@@ -273,6 +286,32 @@ mod tests {
 
     fn requests(seen: &Seen) -> String {
         seen.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn a_workflow_adds_up_the_usage_of_its_calls() {
+        use brok_sdk::payload::TokenUsage;
+        let draft = reply(
+            "200 OK",
+            r#"{"choices":[{"message":{"content":"D"}}],"usage":{"prompt_tokens":100,"completion_tokens":10}}"#,
+        );
+        let last = r#"{"choices":[{"delta":{"content":"F"}}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":200,"completion_tokens":20}}"#;
+        let (llm, _) =
+            setup(&[("draft", draft), ("check", streamed(last))], &[("primary", "draft"), ("reviewer", "check")]).await;
+        let settings = settings(Workflow::Review);
+        let ask = follow_up("q".into());
+        let run =
+            Run { llm: &llm, settings: &settings, ask: &ask, hits: &[], system: "sys", workflow: Workflow::Review };
+        let mut opened = super::run(&run).await.unwrap();
+        assert_eq!(opened.usage.total(), Some(TokenUsage { input_tokens: 100, output_tokens: 10 }), "the draft so far");
+        let mut delta = opened.first.take();
+        while let Some(piece) = delta {
+            piece.unwrap();
+            delta = opened.rest.next().await;
+        }
+        assert_eq!(opened.usage.total(), Some(TokenUsage { input_tokens: 300, output_tokens: 30 }));
     }
 
     #[tokio::test]

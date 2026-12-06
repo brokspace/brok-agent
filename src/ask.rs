@@ -15,7 +15,7 @@ use futures_util::{Stream, StreamExt};
 
 use crate::context::{Limit, MESSAGE_OVERHEAD_TOKENS, TokenUsage, deduplicate, estimate_tokens, prefer_modified};
 use crate::guardrails::{redact_secrets, validate_prompt};
-use crate::llm::{LlmClient, LlmError, Message, explain};
+use crate::llm::{LlmClient, LlmError, Message, Meter, explain};
 use crate::orchestrate::classifier::Service;
 use crate::orchestrate::routing::{Explicit, Recommendation, Role, Task, route};
 use crate::orchestrate::workflow::{self, Run};
@@ -280,7 +280,12 @@ async fn answer(
         client.reply(request, &AskChunk { text: text? }).await?;
         delta = answer.rest.next().await;
     }
-    Ok(AskDone { provider: answer.provider, model: answer.model, sources: answer.sources, steps: answer.steps })
+    // Read once the stream has ended: the provider reports usage last.
+    let usage = answer.usage.total();
+    if let Some(usage) = usage {
+        tracing::info!(input_tokens = usage.input_tokens, output_tokens = usage.output_tokens, "provider usage");
+    }
+    Ok(AskDone { provider: answer.provider, model: answer.model, sources: answer.sources, steps: answer.steps, usage })
 }
 
 /// Tokens a fallback model is given when nothing says how much it takes:
@@ -321,6 +326,9 @@ pub(crate) struct Opened {
     pub(crate) rest: Deltas,
     /// The model calls of a workflow; empty for a single answer.
     pub(crate) steps: Vec<RunStep>,
+    /// The tokens the provider reports, complete once `rest` has ended. A
+    /// workflow adds its earlier calls.
+    pub(crate) usage: Meter,
 }
 
 /// A prompt ready to send to one provider.
@@ -404,6 +412,7 @@ pub(crate) fn prepare(
 
 /// Sends a prepared prompt and waits for the answer to start.
 pub(crate) async fn start(prepared: Prepared) -> Result<Opened, LlmError> {
+    let usage = prepared.client.meter();
     let mut rest: Deltas = Box::pin(prepared.client.stream(&prepared.messages).await?);
     let first = match rest.next().await {
         Some(Err(error)) if error.out_of_quota() => return Err(error),
@@ -416,6 +425,7 @@ pub(crate) async fn start(prepared: Prepared) -> Result<Opened, LlmError> {
         first,
         rest,
         steps: Vec::new(),
+        usage,
     })
 }
 
