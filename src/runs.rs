@@ -482,7 +482,9 @@ impl Runs {
                     RunChange::Paused
                 }
                 Action::Resume => {
-                    // A run held after a failed step continues with its next one.
+                    // A run held after a failed step continues with its next one,
+                    // so its error no longer applies. For a plain pause `error`
+                    // is already None and clearing it changes nothing.
                     entry.info.error = None;
                     entry.paused.send_replace(false);
                     RunChange::Resumed

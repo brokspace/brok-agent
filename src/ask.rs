@@ -160,6 +160,7 @@ pub async fn handle_sequence(
                 Arc::clone(&dirty),
                 classifier.clone(),
             );
+            let skill_name = skill.name.clone();
             let ask = AskRequest { prompt, skill: Some(skill), ..ask.clone() };
             async move {
                 let step = async {
@@ -167,7 +168,7 @@ pub async fn handle_sequence(
                         client.reply(&request, &AskChunk { text: "\n\n".to_owned() }).await?;
                     }
                     let mut text = Some(String::new());
-                    let done = answer_one(
+                    let answered = answer_one(
                         &client,
                         &request,
                         &settings,
@@ -179,8 +180,19 @@ pub async fn handle_sequence(
                         Steps::Quiet,
                         &mut text,
                     )
-                    .await?;
-                    anyhow::Ok((done, text.unwrap_or_default()))
+                    .await;
+                    let text = text.unwrap_or_default();
+                    match answered {
+                        Ok(done) => anyhow::Ok((done, text)),
+                        Err(e) => {
+                            // Mark a section cut short so readers do not take it as complete.
+                            if !text.trim().is_empty() {
+                                let note = crate::sequence::failed_note(&skill_name);
+                                client.reply(&request, &AskChunk { text: note }).await?;
+                            }
+                            Err(e)
+                        }
+                    }
                 };
                 // Run events go to every subscriber: keep credentials out of the error.
                 step.await.map_err(|e| redact_secrets(&format!("{e:#}")).0)
