@@ -30,12 +30,14 @@
     ]
   },
   "subscribes_to": [
-    "agent:ask"
+    "agent:ask",
+    "agent:run"
   ],
   "publishes_to": [
     "file:changed",
     "review:result",
     "agent:ask.*",
+    "agent:run.*",
     "index:search"
   ],
   "build": {

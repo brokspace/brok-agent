@@ -180,6 +180,45 @@ A per-shard provider (`llm.roles` with `shard:<name>`) is planned in
 Four questions are answered at once and 28 more wait their turn. Beyond that the requester gets
 `agent:ask.error` saying the agent is busy, so a burst cannot start unbounded searches and model calls.
 
+### Named runs
+
+A named run answers one question like `agent:ask`, under a name you give, and can be listed, paused,
+resumed and stopped. It has the same caps as any question (ADR 0022) and grants no permission. At most
+`agents.max_concurrent` runs work at once (default: the threads available on the machine); up to 64 more
+wait, and a 65th start is refused.
+
+```yaml
+shards:
+  brok-agent:
+    settings:
+      agents:
+        max_concurrent: 2
+```
+
+| Direction | Topic | Payload |
+|---|---|---|
+| subscribes | `agent:run` | `{ action: "start" \| "list" \| "stop" \| "pause" \| "resume", id?, name?, ask? }` |
+| replies | `agent:run.result` | `{ run? }` (start, stop, pause, resume), `{ runs }` (list, newest first) or `{ error }` |
+| publishes | `agent:run.event` | `{ type: "run", event, run }` or `{ type: "step", run_id, id, kind, label, state, duration_ms? }` |
+| publishes | `agent:ask.chunk` / `.done` / `.error` | the answer, with the run id as correlation id |
+
+`start` needs `name` (1 to 80 characters) and `ask` (an `AskRequest`); the others need `id`. A run is:
+
+```json
+{"id": "6f1c...", "name": "release notes", "state": "running", "created_at_ms": 1765000000000,
+ "started_at_ms": 1765000000100, "step": {"id": "search", "kind": "read", "label": "Search the workspace index", "state": "running"}}
+```
+
+`state` is `queued`, `running`, `paused`, `done`, `failed` or `stopped`; `ended_at_ms` and `error` appear
+when they apply. `event` is `queued`, `started`, `paused`, `resumed`, `finished`, `failed` or `stopped`.
+Steps (`search`, then `model`) use the shape of [brok#152](https://github.com/brokspace/brok/issues/152).
+These field names are stable: new fields may be added, none are renamed or removed without a major version.
+
+A pause takes effect before the next step: the current one finishes first, and a paused run that was
+running keeps its place. A run paused while queued takes no place until resumed. Stopping cancels the
+run at once and frees its place. The last 50 ended runs stay in the list; runs live in memory and end
+with the agent.
+
 ## Guardrails
 
 - Prompts must be non-empty and at most 16 000 characters.

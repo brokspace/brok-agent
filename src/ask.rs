@@ -113,10 +113,13 @@ fn retrieval_request(ask: &AskRequest, limit: usize, members: bool) -> SearchReq
     SearchRequest::new(retrieval_query(&ask.prompt, &ask.history)).limit(limit).scope(scope)
 }
 
+use crate::runs::StepKind;
+
 /// The files with uncommitted changes, kept current by the change tracker.
 pub type Dirty = std::sync::Arc<std::sync::RwLock<std::collections::BTreeSet<String>>>;
 
 /// Handles one `agent:ask` request, always ending with `done` or `error`.
+#[allow(clippy::too_many_arguments)]
 pub async fn handle(
     client: BrokClient,
     request: Event,
@@ -125,8 +128,12 @@ pub async fn handle(
     members: bool,
     dirty: Dirty,
     classifier: Classifier,
+    control: Option<crate::runs::Control>,
 ) {
-    let outcome = answer(&client, &request, &settings, &llm, members, &dirty, &classifier).await;
+    let outcome = answer(&client, &request, &settings, &llm, members, &dirty, &classifier, control.as_ref()).await;
+    if let Some(control) = &control {
+        control.finish(outcome.as_ref().map(|_| ()).map_err(|e| format!("{e:#}"))).await;
+    }
     let sent = match outcome {
         Ok(done) => client.reply(&request, &done).await,
         Err(e) => {
@@ -218,6 +225,7 @@ fn choose_provider<'a>(
     Ok(llm.resolve(Some(decision.provider))?)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn answer(
     client: &BrokClient,
     request: &Event,
@@ -226,6 +234,7 @@ async fn answer(
     members: bool,
     dirty: &Dirty,
     classifier: &Classifier,
+    control: Option<&crate::runs::Control>,
 ) -> anyhow::Result<AskDone> {
     let ask: AskRequest = request.decode().context("malformed agent:ask payload")?;
     validate_prompt(&ask.prompt)?;
@@ -243,6 +252,9 @@ async fn answer(
 
     let limit = ask.context_chunks.unwrap_or(settings.context_chunks);
     let candidates = if adaptive { (limit * 2).min(64) } else { limit };
+    if let Some(control) = control {
+        control.step("search", StepKind::Read, "Search the workspace index").await;
+    }
     let mut hits = if candidates == 0 {
         Vec::new()
     } else {
@@ -269,6 +281,9 @@ async fn answer(
         provider,
         settings: tuned(settings, provider, true),
     });
+    if let Some(control) = control {
+        control.step("model", StepKind::Network, &format!("Ask {provider_name}")).await;
+    }
     let mut answer = if workflow != Workflow::Single {
         let run = Run { llm, settings, ask: &ask, hits: &hits, system: &system, workflow };
         workflow::run(&run).await?

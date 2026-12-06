@@ -64,6 +64,23 @@ pub struct AgentSettings {
     pub system_prompt: Option<String>,
     /// Choosing models by role (ADR 0022).
     pub orchestration: OrchestrationSettings,
+    /// Named runs (`agent:run`).
+    pub agents: AgentsSettings,
+}
+
+/// Named Brok Agent runs started over `agent:run`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct AgentsSettings {
+    /// Runs working at the same time; more wait in the queue. Defaults to the
+    /// threads available on this machine. 0 is read as 1.
+    pub max_concurrent: usize,
+}
+
+impl Default for AgentsSettings {
+    fn default() -> Self {
+        Self { max_concurrent: std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get) }
+    }
 }
 
 impl Default for AgentSettings {
@@ -81,6 +98,7 @@ impl Default for AgentSettings {
             review: ReviewSettings::default(),
             system_prompt: None,
             orchestration: OrchestrationSettings::default(),
+            agents: AgentsSettings::default(),
         }
     }
 }
