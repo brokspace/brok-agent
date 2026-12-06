@@ -15,6 +15,7 @@ mod orchestrate;
 mod queue;
 mod review;
 mod runs;
+mod sequence;
 mod settings;
 mod tracker;
 mod watch;
@@ -167,12 +168,18 @@ async fn run() -> anyhow::Result<()> {
                 }
                 Some(event) if event.is::<RunCommand>() => {
                     let reply = match event.decode::<RunCommand>() {
-                        Ok(command) => command_reply(&runs, command, |id, ask| {
+                        Ok(command) => command_reply(&runs, command, |id, ask, skills| {
                             let mut request = Event::from_payload(&ask)?;
                             // The answer's agent:ask.* replies carry the run id.
                             request.id = id;
                             let (client, settings, llm, dirty, classifier) = (client.clone(), Arc::clone(&settings), Arc::clone(&llm), Arc::clone(&dirty), Arc::clone(&classifier));
-                            Ok(move |control| ask::handle(client, request, settings, llm, members, dirty, classifier, Some(control)))
+                            Ok(move |control| async move {
+                                if skills.is_empty() {
+                                    ask::handle(client, request, settings, llm, members, dirty, classifier, Some(control)).await;
+                                } else {
+                                    ask::handle_sequence(client, request, skills, settings, llm, members, dirty, classifier, control).await;
+                                }
+                            })
                         }),
                         Err(e) => RunReply { error: Some(format!("malformed agent:run payload: {e}")), ..RunReply::default() },
                     };
@@ -212,7 +219,7 @@ async fn run() -> anyhow::Result<()> {
 fn command_reply<F, W>(
     runs: &Runs,
     command: RunCommand,
-    answer: impl FnOnce(uuid::Uuid, AskRequest) -> anyhow::Result<W>,
+    answer: impl FnOnce(uuid::Uuid, AskRequest, Vec<brok_sdk::payload::SkillInvocation>) -> anyhow::Result<W>,
 ) -> RunReply
 where
     W: FnOnce(runs::Control) -> F,
@@ -229,8 +236,13 @@ where
                     .clone()
                     .ok_or_else(|| RunError::BadRequest("start needs the `ask` to answer".into()))?;
                 guardrails::validate_prompt(&ask.prompt).map_err(|e| RunError::BadRequest(e.to_string()))?;
+                sequence::check(&command.skills).map_err(RunError::BadRequest)?;
+                if !command.skills.is_empty() && ask.skill.is_some() {
+                    return Err(RunError::BadRequest("give either `skills` or `ask.skill`, not both".into()));
+                }
                 let id = uuid::Uuid::new_v4();
-                let work = answer(id, ask).map_err(|e| RunError::BadRequest(format!("{e:#}")))?;
+                let work =
+                    answer(id, ask, command.skills.clone()).map_err(|e| RunError::BadRequest(format!("{e:#}")))?;
                 runs.start_with_id(id, name, work)
             })();
             started.into()
@@ -427,8 +439,9 @@ mod tests {
             id: None,
             name: name.map(str::to_owned),
             ask: prompt.map(|p| serde_json::from_value(serde_json::json!({ "prompt": p })).unwrap()),
+            skills: Vec::new(),
         };
-        let work = |_, _| Ok(|_: runs::Control| async {});
+        let work = |_, _, _| Ok(|_: runs::Control| async {});
         let reply = command_reply(&runs, command(Action::Start, Some("docs"), Some("what is brok?")), work);
         let run = reply.run.expect("started");
         assert_eq!(run.name, "docs");
@@ -436,6 +449,14 @@ mod tests {
         assert!(command_reply(&runs, command(Action::Start, Some("n"), None), work).error.is_some());
         assert!(command_reply(&runs, command(Action::Start, Some("n"), Some("  ")), work).error.is_some());
         assert!(command_reply(&runs, command(Action::Stop, None, None), work).error.unwrap().contains("`id`"));
+        let skill = |name: &str| brok_sdk::payload::SkillInvocation { name: name.into(), instructions: "do it".into() };
+        let mut too_many = command(Action::Start, Some("n"), Some("q"));
+        too_many.skills = vec![skill("a"); sequence::MAX_SKILLS + 1];
+        assert!(command_reply(&runs, too_many, work).error.unwrap().contains("at most"));
+        let mut both = command(Action::Start, Some("n"), Some("q"));
+        both.skills = vec![skill("a")];
+        both.ask.as_mut().unwrap().skill = Some(skill("b"));
+        assert!(command_reply(&runs, both, work).error.unwrap().contains("not both"));
         let listed = command_reply(&runs, command(Action::List, None, None), work).runs.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, run.id);

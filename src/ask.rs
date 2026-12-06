@@ -131,15 +131,96 @@ pub async fn handle(
     control: Option<crate::runs::Control>,
 ) {
     let outcome = answer(&client, &request, &settings, &llm, members, &dirty, &classifier, control.as_ref()).await;
-    if let Some(control) = &control {
+    conclude(&client, &request, control.as_ref(), outcome).await;
+}
+
+/// Runs the Quick Skills of a named run in order, one step each, then ends
+/// the answer like [`handle`]. Each skill gets the question and the result of
+/// the step before it; see [`crate::sequence`].
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_sequence(
+    client: BrokClient,
+    request: Event,
+    skills: Vec<SkillInvocation>,
+    settings: Arc<AgentSettings>,
+    llm: Arc<LlmConfig>,
+    members: bool,
+    dirty: Dirty,
+    classifier: Classifier,
+    control: crate::runs::Control,
+) {
+    let outcome = async {
+        let ask: AskRequest = request.decode().context("malformed agent:ask payload")?;
+        crate::sequence::run(&skills, &ask.prompt, &control, |index, skill, prompt| {
+            let (client, request, settings, llm, dirty, classifier) = (
+                client.clone(),
+                request.clone(),
+                Arc::clone(&settings),
+                Arc::clone(&llm),
+                Arc::clone(&dirty),
+                classifier.clone(),
+            );
+            let skill_name = skill.name.clone();
+            let ask = AskRequest { prompt, skill: Some(skill), ..ask.clone() };
+            async move {
+                let step = async {
+                    if index > 0 {
+                        client.reply(&request, &AskChunk { text: "\n\n".to_owned() }).await?;
+                    }
+                    let mut text = Some(String::new());
+                    let answered = answer_one(
+                        &client,
+                        &request,
+                        &settings,
+                        &llm,
+                        members,
+                        &dirty,
+                        &classifier,
+                        &ask,
+                        Steps::Quiet,
+                        &mut text,
+                    )
+                    .await;
+                    let text = text.unwrap_or_default();
+                    match answered {
+                        Ok(done) => anyhow::Ok((done, text)),
+                        Err(e) => {
+                            // Mark a section cut short so readers do not take it as complete.
+                            if !text.trim().is_empty() {
+                                let note = crate::sequence::failed_note(&skill_name);
+                                client.reply(&request, &AskChunk { text: note }).await?;
+                            }
+                            Err(e)
+                        }
+                    }
+                };
+                // Run events go to every subscriber: keep credentials out of the error.
+                step.await.map_err(|e| redact_secrets(&format!("{e:#}")).0)
+            }
+        })
+        .await
+        .map_err(anyhow::Error::msg)
+    }
+    .await;
+    conclude(&client, &request, Some(&control), outcome).await;
+}
+
+/// Ends a run (when there is one) and the answer stream with `done` or `error`.
+async fn conclude(
+    client: &BrokClient,
+    request: &Event,
+    control: Option<&crate::runs::Control>,
+    outcome: anyhow::Result<AskDone>,
+) {
+    if let Some(control) = control {
         // Run events go to every subscriber: keep credentials out of the error.
         control.finish(outcome.as_ref().map(|_| ()).map_err(|e| redact_secrets(&format!("{e:#}")).0)).await;
     }
     let sent = match outcome {
-        Ok(done) => client.reply(&request, &done).await,
+        Ok(done) => client.reply(request, &done).await,
         Err(e) => {
             tracing::warn!(error = format!("{e:#}"), "ask failed");
-            client.reply(&request, &AskFailed { message: format!("{e:#}") }).await
+            client.reply(request, &AskFailed { message: format!("{e:#}") }).await
         }
     };
     if let Err(e) = sent {
@@ -256,6 +337,39 @@ async fn answer(
     control: Option<&crate::runs::Control>,
 ) -> anyhow::Result<AskDone> {
     let ask: AskRequest = request.decode().context("malformed agent:ask payload")?;
+    let steps = Steps::Ask(control);
+    answer_one(client, request, settings, llm, members, dirty, classifier, &ask, steps, &mut None).await
+}
+
+/// How [`answer_one`] reports its stages.
+#[derive(Clone, Copy)]
+enum Steps<'a> {
+    /// A plain question or named run: `search`, then `model`.
+    Ask(Option<&'a crate::runs::Control>),
+    /// One Quick Skill of a sequence, which is a single step reported by the caller.
+    Quiet,
+}
+
+/// Answers `ask`, streaming it to `request`. When `collect` is set, the
+/// streamed text is also kept there (a skill sequence feeds it to the next step).
+#[allow(clippy::too_many_arguments)]
+async fn answer_one(
+    client: &BrokClient,
+    request: &Event,
+    settings: &AgentSettings,
+    llm: &LlmConfig,
+    members: bool,
+    dirty: &Dirty,
+    classifier: &Classifier,
+    ask: &AskRequest,
+    steps: Steps<'_>,
+    collect: &mut Option<String>,
+) -> anyhow::Result<AskDone> {
+    let ask = ask.clone();
+    let control = match steps {
+        Steps::Ask(control) => control,
+        Steps::Quiet => None,
+    };
     validate_prompt(&ask.prompt)?;
     let workflow = chosen_workflow(settings, &ask)?;
     let recommendation = recommend(settings, llm, &ask, classifier).await;
@@ -311,7 +425,11 @@ async fn answer(
     };
     let mut delta = answer.first.take();
     while let Some(text) = delta {
-        client.reply(request, &AskChunk { text: text? }).await?;
+        let text = text?;
+        if let Some(collected) = collect.as_mut() {
+            collected.push_str(&text);
+        }
+        client.reply(request, &AskChunk { text }).await?;
         delta = answer.rest.next().await;
     }
     // Read once the stream has ended: the provider reports usage last.

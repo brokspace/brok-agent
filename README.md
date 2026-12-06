@@ -201,9 +201,9 @@ shards:
 
 | Direction | Topic | Payload |
 |---|---|---|
-| subscribes | `agent:run` | `{ action: "start" \| "list" \| "stop" \| "pause" \| "resume", id?, name?, ask? }` |
+| subscribes | `agent:run` | `{ action: "start" \| "list" \| "stop" \| "pause" \| "resume", id?, name?, ask?, skills? }` |
 | replies | `agent:run.result` | `{ run? }` (start, stop, pause, resume), `{ runs }` (list, newest first) or `{ error }` |
-| publishes | `agent:run.event` | `{ type: "run", event, run }` or `{ type: "step", run_id, id, kind, label, state, duration_ms? }` |
+| publishes | `agent:run.event` | `{ type: "run", event, run }` or `{ type: "step", run_id, id, kind, label, skill?, state, duration_ms? }` |
 | publishes | `agent:ask.chunk` / `.done` / `.error` | the answer, with the run id as correlation id; a stopped run ends with `.error` `"stopped"` |
 
 `start` needs `name` (1 to 80 characters) and `ask` (an `AskRequest`); the others need `id`. A run is:
@@ -227,6 +227,29 @@ the order the changes happened.
 
 A step's `label` is an English fallback; clients show their own text by step `id` (`search`, `model`).
 A failed run's `error` has credentials removed, since every subscriber sees it.
+
+#### Quick Skill sequences
+
+A run can follow one Quick Skill or an ordered list of them: `start` with `skills`, a list of
+`{ name, instructions }` (as `ask.skill` of `brok skill run`; the client reads the skill files, the agent
+reads none). Each skill is one step, `skill-1`, `skill-2` and so on, with `kind: "network"`, the skill's
+name in `skill` and the label `Quick Skill <name>`; there are no `search` and `model` steps then.
+
+```json
+{"action": "start", "name": "release notes", "ask": {"prompt": "Write the notes for v1.2"},
+ "skills": [{"name": "plan", "instructions": "..."}, {"name": "write", "instructions": "..."}]}
+```
+
+Every step answers the question under its skill, with the result of the step before it appended (its
+end kept when it is too long for the 16,000 character prompt limit). All steps stream into the same
+answer, separated by a blank line; `agent:ask.done` comes from the last step, with `usage` summed over
+the steps. A failed step pauses the run, with the reason in `error`: `resume` goes on with the next skill
+(carrying the last good result), `stop` ends the run. A failed last step fails the run. Pause and stop
+work between skills as between any steps.
+
+A run follows at most 16 Quick Skills; give either `skills` or `ask.skill`, not both. Each step has the
+caps of one question (ADR 0022). A Quick Skill only steers the model: it grants no permission, whatever
+the level, and runs no tools.
 
 `agent:run` has no owners: any client on the local bus can list every run and pause or stop any of
 them, as with every topic on the bus. The last 50 ended runs stay in the list; runs live in memory and
