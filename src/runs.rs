@@ -16,7 +16,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use brok_sdk::payload::{AskRequest, Payload};
+use brok_sdk::payload::{AskRequest, Payload, SkillInvocation};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::AbortHandle;
@@ -184,6 +184,9 @@ pub struct StepEvent {
     pub kind: StepKind,
     /// Short human label.
     pub label: String,
+    /// The Quick Skill the step follows, in a skill sequence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<String>,
     /// Where it is.
     pub state: StepState,
     /// How long it took, once it ended.
@@ -250,6 +253,10 @@ pub struct RunCommand {
     /// The question a new run answers (start), as for `agent:ask`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask: Option<AskRequest>,
+    /// Quick Skills to follow in order, one step each (start). Empty: the
+    /// run answers `ask` once, with `search` and `model` steps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<SkillInvocation>,
 }
 
 impl Payload for RunCommand {
@@ -475,6 +482,8 @@ impl Runs {
                     RunChange::Paused
                 }
                 Action::Resume => {
+                    // A run held after a failed step continues with its next one.
+                    entry.info.error = None;
                     entry.paused.send_replace(false);
                     RunChange::Resumed
                 }
@@ -532,6 +541,37 @@ impl Control {
     ///
     /// `label` is an English fallback for display; clients translate by `id`.
     pub async fn step(&self, id: &str, kind: StepKind, label: &str) {
+        self.begin(id, kind, label, None).await;
+    }
+
+    /// [`Control::step`] for a step that follows the Quick Skill `skill`.
+    pub async fn skill_step(&self, id: &str, skill: &str) {
+        self.begin(id, StepKind::Network, &format!("Quick Skill {skill}"), Some(skill)).await;
+    }
+
+    /// Fails the current step and pauses the run with `error`, giving its
+    /// place back. `true` once the user resumes it; `false` when it ended.
+    pub async fn hold_after_failure(&self, error: String) -> bool {
+        let held = self.update(|entry| {
+            if entry.info.state.is_ended() {
+                return false;
+            }
+            if let Some(step) = end_step(entry, StepState::Failed) {
+                self.runs.publish(RunEvent::Step { run_id: self.id, step });
+            }
+            entry.info.state = RunState::Paused;
+            entry.info.error = Some(error);
+            entry.paused.send_replace(true);
+            entry.place = None;
+            entry.admitted = false;
+            self.runs.changed(RunChange::Paused, entry.info.clone());
+            true
+        });
+        let mut paused = self.paused.clone();
+        held == Some(true) && self.runs.take_place(self.id, &mut paused).await
+    }
+
+    async fn begin(&self, id: &str, kind: StepKind, label: &str, skill: Option<&str>) {
         let released = self.update(|entry| {
             if let Some(step) = end_step(entry, StepState::Done) {
                 self.runs.publish(RunEvent::Step { run_id: self.id, step });
@@ -551,6 +591,7 @@ impl Control {
             id: id.to_owned(),
             kind,
             label: label.to_owned(),
+            skill: skill.map(str::to_owned),
             state: StepState::Running,
             duration_ms: None,
         };
@@ -658,6 +699,7 @@ mod tests {
                 id: "search".into(),
                 kind: StepKind::Read,
                 label: "Search".into(),
+                skill: None,
                 state: StepState::Running,
                 duration_ms: None,
             }),
@@ -676,6 +718,7 @@ mod tests {
                 id: "model".into(),
                 kind: StepKind::Network,
                 label: "Ask local".into(),
+                skill: None,
                 state: StepState::Done,
                 duration_ms: Some(5),
             },
