@@ -8,6 +8,7 @@
 //! It is launched by `brok run`; see the README for running it standalone.
 
 mod ask;
+mod cli;
 mod context;
 mod guardrails;
 mod llm;
@@ -92,6 +93,7 @@ async fn run() -> anyhow::Result<()> {
     let llm = Arc::new(LlmConfig::from_value(&context.llm)?);
     client.subscribe([TopicPattern::new(topics::AGENT_ASK)?, TopicPattern::new(runs::AGENT_RUN)?]).await?;
 
+    cli::set_workspace(context.workspace_root.clone());
     let reviewer = Reviewer::new(&settings.review, &llm, context.workspace_root.clone()).unwrap_or_else(|e| {
         tracing::warn!("pre-indexation review disabled: {e:#}");
         None

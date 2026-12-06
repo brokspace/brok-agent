@@ -39,6 +39,9 @@ pub enum LlmError {
     /// The response could not be understood.
     #[error("unexpected response: {0}")]
     Decode(String),
+    /// An agent CLI could not be run or failed; the message says what to do.
+    #[error("{0}")]
+    Cli(String),
 }
 
 impl LlmError {
@@ -65,6 +68,9 @@ impl LlmError {
 /// happened and one thing to do next. Never includes the API key, nor
 /// credentials written in the URL.
 pub fn explain(error: &LlmError, name: &str, provider: &LlmProvider) -> String {
+    if let LlmError::Cli(message) = error {
+        return format!("the agent CLI of `{name}` failed: {message}");
+    }
     let url = without_credentials(&provider.base_url);
     let choose = "choose another model with `brok setup llm`";
     match error {
@@ -178,6 +184,8 @@ impl Meter {
 /// Client bound to one provider.
 #[derive(Debug, Clone)]
 pub struct LlmClient {
+    /// Set for an agent CLI; the HTTP fields are then unused.
+    cli: Option<LlmProvider>,
     http: reqwest::Client,
     endpoint: String,
     model: String,
@@ -190,6 +198,18 @@ pub struct LlmClient {
 impl LlmClient {
     /// Builds a client, reading the API key from the environment if needed.
     pub fn new(provider: &LlmProvider) -> Result<Self, LlmError> {
+        if provider.is_cli() {
+            return Ok(Self {
+                cli: Some(provider.clone()),
+                http: reqwest::Client::new(),
+                endpoint: String::new(),
+                model: provider.model.clone(),
+                api_key: None,
+                temperature: None,
+                max_tokens: None,
+                meter: Meter::default(),
+            });
+        }
         let api_key = match &provider.api_key_env {
             Some(var) => Some(std::env::var(var).map_err(|_| LlmError::MissingApiKey(var.clone()))?),
             None => None,
@@ -203,6 +223,7 @@ impl LlmClient {
         }
         let http = builder.build()?;
         Ok(Self {
+            cli: None,
             http,
             endpoint: format!("{}/chat/completions", provider.base_url.trim_end_matches('/')),
             model: provider.model.clone(),
@@ -270,6 +291,14 @@ impl LlmClient {
 
     /// Non-streaming completion; returns the whole answer.
     pub async fn complete(&self, messages: &[Message]) -> Result<String, LlmError> {
+        if self.cli.is_some() {
+            let mut pieces = self.stream(messages).await?;
+            let mut answer = String::new();
+            while let Some(piece) = pieces.next().await {
+                answer.push_str(&piece?);
+            }
+            return Ok(answer);
+        }
         let value: Value = self.send(messages, false).await?.json().await?;
         if let Some(err) = api_error(&value) {
             return Err(LlmError::Api(err));
@@ -287,11 +316,15 @@ impl LlmClient {
     pub async fn stream(
         &self,
         messages: &[Message],
-    ) -> Result<impl Stream<Item = Result<String, LlmError>> + Send + 'static, LlmError> {
+    ) -> Result<std::pin::Pin<Box<dyn Stream<Item = Result<String, LlmError>> + Send + 'static>>, LlmError> {
+        if let Some(provider) = &self.cli {
+            // A CLI reports no token usage: the meter stays empty.
+            return Ok(Box::pin(crate::cli::stream(provider, crate::cli::render(messages), crate::cli::LIMITS)?));
+        }
         let body = Box::pin(self.send(messages, true).await?.bytes_stream());
         let state = (body, SseParser::default(), VecDeque::<String>::new(), false);
         let meter = self.meter.clone();
-        Ok(stream::unfold(state, move |(mut body, mut parser, mut queue, mut done)| {
+        Ok(Box::pin(stream::unfold(state, move |(mut body, mut parser, mut queue, mut done)| {
             let meter = meter.clone();
             async move {
                 loop {
@@ -322,7 +355,7 @@ impl LlmClient {
                     }
                 }
             }
-        }))
+        })))
     }
 }
 
@@ -440,6 +473,7 @@ mod tests {
             max_input_tokens: None,
             temperature: None,
             max_tokens: None,
+            ..Default::default()
         }
     }
 
@@ -751,9 +785,35 @@ mod tests {
             temperature: None,
             max_tokens: None,
             max_input_tokens: None,
+            ..Default::default()
         };
         let err = LlmClient::new(&provider).unwrap_err();
         assert!(err.to_string().contains("BROK_AGENT_TEST_SURELY_UNSET_KEY"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cli_provider_answers_through_the_same_client() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("claude");
+        std::fs::write(&cli, "#!/bin/sh\nprintf 'got: '; cat\n").unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let provider: LlmProvider = serde_json::from_value(serde_json::json!({
+            "kind": "cli", "command": "claude", "path": cli.to_string_lossy(), "model": "default"
+        }))
+        .unwrap();
+        assert!(!provider.runs_here(), "a CLI is never a local fallback");
+        let client = LlmClient::new(&provider).unwrap();
+        let answer = client.complete(&[Message::user("hi")]).await.unwrap();
+        assert_eq!(answer, "got: hi");
+        assert_eq!(client.meter().total(), None, "a CLI reports no usage");
+
+        std::fs::write(&cli, "#!/bin/sh\necho 'please log in' >&2\nexit 2\n").unwrap();
+        let error = client.complete(&[Message::user("hi")]).await.unwrap_err();
+        let message = explain(&error, "claude", &provider);
+        assert!(message.contains("the agent CLI of `claude` failed") && message.contains("Run `claude`"), "{message}");
+        assert!(!error.out_of_quota());
     }
 
     #[test]

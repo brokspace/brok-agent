@@ -48,6 +48,7 @@ pub(super) fn llm(roles: &[(&str, &str)]) -> LlmConfig {
         temperature: None,
         max_tokens: None,
         max_input_tokens: None,
+        ..Default::default()
     };
     LlmConfig {
         default: "local".into(),
