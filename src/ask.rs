@@ -113,10 +113,13 @@ fn retrieval_request(ask: &AskRequest, limit: usize, members: bool) -> SearchReq
     SearchRequest::new(retrieval_query(&ask.prompt, &ask.history)).limit(limit).scope(scope)
 }
 
+use crate::runs::StepKind;
+
 /// The files with uncommitted changes, kept current by the change tracker.
 pub type Dirty = std::sync::Arc<std::sync::RwLock<std::collections::BTreeSet<String>>>;
 
 /// Handles one `agent:ask` request, always ending with `done` or `error`.
+#[allow(clippy::too_many_arguments)]
 pub async fn handle(
     client: BrokClient,
     request: Event,
@@ -125,8 +128,13 @@ pub async fn handle(
     members: bool,
     dirty: Dirty,
     classifier: Classifier,
+    control: Option<crate::runs::Control>,
 ) {
-    let outcome = answer(&client, &request, &settings, &llm, members, &dirty, &classifier).await;
+    let outcome = answer(&client, &request, &settings, &llm, members, &dirty, &classifier, control.as_ref()).await;
+    if let Some(control) = &control {
+        // Run events go to every subscriber: keep credentials out of the error.
+        control.finish(outcome.as_ref().map(|_| ()).map_err(|e| redact_secrets(&format!("{e:#}")).0)).await;
+    }
     let sent = match outcome {
         Ok(done) => client.reply(&request, &done).await,
         Err(e) => {
@@ -146,6 +154,24 @@ pub async fn refuse_busy(client: BrokClient, request: Event) {
         tracing::warn!(error = %e, "cannot deliver the busy reply");
     }
 }
+
+/// Ends the answer stream of a stopped run with `agent:ask.error`, sent with
+/// the run id as correlation id like the rest of its answer.
+pub async fn end_stopped(client: &BrokClient, run: uuid::Uuid) {
+    let sent = match Event::from_payload(&AskFailed { message: STOPPED.to_owned() }) {
+        Ok(mut event) => {
+            event.correlation_id = Some(run);
+            client.publish(event).await.map_err(anyhow::Error::from)
+        }
+        Err(e) => Err(e.into()),
+    };
+    if let Err(e) = sent {
+        tracing::warn!(error = %e, "cannot end the answer of a stopped run");
+    }
+}
+
+/// The `agent:ask.error` message of a stopped run.
+pub const STOPPED: &str = "stopped";
 
 /// How the question is answered: what it asks for, else the setting. Only with
 /// orchestration on; asking for a workflow while it is off is an error, not a
@@ -218,6 +244,7 @@ fn choose_provider<'a>(
     Ok(llm.resolve(Some(decision.provider))?)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn answer(
     client: &BrokClient,
     request: &Event,
@@ -226,6 +253,7 @@ async fn answer(
     members: bool,
     dirty: &Dirty,
     classifier: &Classifier,
+    control: Option<&crate::runs::Control>,
 ) -> anyhow::Result<AskDone> {
     let ask: AskRequest = request.decode().context("malformed agent:ask payload")?;
     validate_prompt(&ask.prompt)?;
@@ -243,6 +271,9 @@ async fn answer(
 
     let limit = ask.context_chunks.unwrap_or(settings.context_chunks);
     let candidates = if adaptive { (limit * 2).min(64) } else { limit };
+    if let Some(control) = control {
+        control.step("search", StepKind::Read, "Search the workspace index").await;
+    }
     let mut hits = if candidates == 0 {
         Vec::new()
     } else {
@@ -269,6 +300,9 @@ async fn answer(
         provider,
         settings: tuned(settings, provider, true),
     });
+    if let Some(control) = control {
+        control.step("model", StepKind::Network, &format!("Ask {provider_name}")).await;
+    }
     let mut answer = if workflow != Workflow::Single {
         let run = Run { llm, settings, ask: &ask, hits: &hits, system: &system, workflow };
         workflow::run(&run).await?

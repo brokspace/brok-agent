@@ -14,6 +14,7 @@ mod llm;
 mod orchestrate;
 mod queue;
 mod review;
+mod runs;
 mod settings;
 mod tracker;
 mod watch;
@@ -32,6 +33,7 @@ use tracing_subscriber::EnvFilter;
 use crate::orchestrate::classifier::Service;
 use crate::queue::{AskQueue, Pending};
 use crate::review::Reviewer;
+use crate::runs::{Action, RunCommand, RunError, RunReply, Runs};
 use crate::settings::{AgentSettings, LlmConfig};
 use crate::tracker::Tracker;
 use crate::watch::{FsWatcher, Strategy};
@@ -87,7 +89,7 @@ async fn run() -> anyhow::Result<()> {
         tracing::info!(members = context.members.len(), "answers also draw on the Meta Workspace members");
     }
     let llm = Arc::new(LlmConfig::from_value(&context.llm)?);
-    client.subscribe([TopicPattern::new(topics::AGENT_ASK)?]).await?;
+    client.subscribe([TopicPattern::new(topics::AGENT_ASK)?, TopicPattern::new(runs::AGENT_RUN)?]).await?;
 
     let reviewer = Reviewer::new(&settings.review, &llm, context.workspace_root.clone()).unwrap_or_else(|e| {
         tracing::warn!("pre-indexation review disabled: {e:#}");
@@ -126,6 +128,19 @@ async fn run() -> anyhow::Result<()> {
     };
     let asks = AskQueue::default();
     let mut pending = Pending::default();
+    let (run_events, mut run_events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let runs = Runs::new(settings.agents.max_concurrent, run_events);
+    let forwarder = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            while let Some(event) = run_events_rx.recv().await {
+                if let Err(e) = client.emit(&event).await {
+                    tracing::warn!(error = %e, "cannot publish a run event");
+                }
+            }
+        })
+    };
+    tracing::info!(max_concurrent = settings.agents.max_concurrent.max(1), "named runs ready");
     tracing::info!(workspace = %context.workspace_root.display(), "brok-agent ready");
 
     loop {
@@ -143,12 +158,36 @@ async fn run() -> anyhow::Result<()> {
                     // Neither branch waits here, so shutdown is handled even when full.
                     if let Some(ticket) = asks.admit() {
                         let request = event.id;
-                        let work = ask::handle(client.clone(), event, Arc::clone(&settings), Arc::clone(&llm), members, Arc::clone(&dirty), Arc::clone(&classifier));
+                        let work = ask::handle(client.clone(), event, Arc::clone(&settings), Arc::clone(&llm), members, Arc::clone(&dirty), Arc::clone(&classifier), None);
                         pending.track(request, tokio::spawn(ticket.run(work)).abort_handle());
                     } else {
                         tracing::warn!("too many questions at once; refusing one");
                         tokio::spawn(ask::refuse_busy(client.clone(), event));
                     }
+                }
+                Some(event) if event.is::<RunCommand>() => {
+                    let reply = match event.decode::<RunCommand>() {
+                        Ok(command) => command_reply(&runs, command, |id, ask| {
+                            let mut request = Event::from_payload(&ask)?;
+                            // The answer's agent:ask.* replies carry the run id.
+                            request.id = id;
+                            let (client, settings, llm, dirty, classifier) = (client.clone(), Arc::clone(&settings), Arc::clone(&llm), Arc::clone(&dirty), Arc::clone(&classifier));
+                            Ok(move |control| ask::handle(client, request, settings, llm, members, dirty, classifier, Some(control)))
+                        }),
+                        Err(e) => RunReply { error: Some(format!("malformed agent:run payload: {e}")), ..RunReply::default() },
+                    };
+                    // A stopped run's answer never ends on its own: end it with
+                    // agent:ask.error so a client following the answer stream stops waiting.
+                    let stopped = reply.run.as_ref().filter(|r| r.state == runs::RunState::Stopped).map(|r| r.id);
+                    let client = client.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = client.reply(&event, &reply).await {
+                            tracing::warn!(error = %e, "cannot deliver the run reply");
+                        }
+                        if let Some(id) = stopped {
+                            ask::end_stopped(&client, id).await;
+                        }
+                    });
                 }
                 Some(event) if event.is::<RequestCancelled>() => match event.decode::<RequestCancelled>() {
                     Ok(cancelled) if pending.cancel(cancelled.request) => {
@@ -163,8 +202,41 @@ async fn run() -> anyhow::Result<()> {
         }
     }
     tracking.abort();
+    forwarder.abort();
     member_tracking.iter().for_each(tokio::task::JoinHandle::abort);
     Ok(())
+}
+
+/// Answers one `agent:run` command. `answer` builds the work of a new run
+/// from its id and question.
+fn command_reply<F, W>(
+    runs: &Runs,
+    command: RunCommand,
+    answer: impl FnOnce(uuid::Uuid, AskRequest) -> anyhow::Result<W>,
+) -> RunReply
+where
+    W: FnOnce(runs::Control) -> F,
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let need_id = || command.id.ok_or_else(|| RunError::BadRequest("this command needs the run `id`".into()));
+    match command.action {
+        Action::List => RunReply { runs: Some(runs.list()), ..RunReply::default() },
+        Action::Start => {
+            let started = (|| {
+                let name = runs::valid_name(command.name.as_deref())?;
+                let ask = command
+                    .ask
+                    .clone()
+                    .ok_or_else(|| RunError::BadRequest("start needs the `ask` to answer".into()))?;
+                guardrails::validate_prompt(&ask.prompt).map_err(|e| RunError::BadRequest(e.to_string()))?;
+                let id = uuid::Uuid::new_v4();
+                let work = answer(id, ask).map_err(|e| RunError::BadRequest(format!("{e:#}")))?;
+                runs.start_with_id(id, name, work)
+            })();
+            started.into()
+        }
+        action => need_id().and_then(|id| runs.act(id, action)).into(),
+    }
 }
 
 /// Where the next scan comes from.
@@ -343,6 +415,31 @@ async fn track(
 #[cfg(test)]
 mod tests {
     use brok_sdk::ShardManifest;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn run_commands_are_answered() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let runs = Runs::new(1, tx);
+        let command = |action, name: Option<&str>, prompt: Option<&str>| RunCommand {
+            action,
+            id: None,
+            name: name.map(str::to_owned),
+            ask: prompt.map(|p| serde_json::from_value(serde_json::json!({ "prompt": p })).unwrap()),
+        };
+        let work = |_, _| Ok(|_: runs::Control| async {});
+        let reply = command_reply(&runs, command(Action::Start, Some("docs"), Some("what is brok?")), work);
+        let run = reply.run.expect("started");
+        assert_eq!(run.name, "docs");
+        assert!(command_reply(&runs, command(Action::Start, None, Some("q")), work).error.is_some());
+        assert!(command_reply(&runs, command(Action::Start, Some("n"), None), work).error.is_some());
+        assert!(command_reply(&runs, command(Action::Start, Some("n"), Some("  ")), work).error.is_some());
+        assert!(command_reply(&runs, command(Action::Stop, None, None), work).error.unwrap().contains("`id`"));
+        let listed = command_reply(&runs, command(Action::List, None, None), work).runs.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, run.id);
+    }
 
     #[test]
     fn shard_manifest_is_valid() {

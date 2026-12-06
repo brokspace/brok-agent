@@ -64,6 +64,27 @@ pub struct AgentSettings {
     pub system_prompt: Option<String>,
     /// Choosing models by role (ADR 0022).
     pub orchestration: OrchestrationSettings,
+    /// Named runs (`agent:run`).
+    pub agents: AgentsSettings,
+}
+
+/// Named runs working at once unless `agents.max_concurrent` says otherwise.
+pub const DEFAULT_MAX_CONCURRENT_RUNS: usize = 2;
+
+/// Named Brok Agent runs started over `agent:run`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct AgentsSettings {
+    /// Runs working at the same time; more wait in the queue. 0 is read as 1.
+    /// This is on top of the four `agent:ask` questions answered at once, so
+    /// the default stays small: a local model serves few calls at a time.
+    pub max_concurrent: usize,
+}
+
+impl Default for AgentsSettings {
+    fn default() -> Self {
+        Self { max_concurrent: DEFAULT_MAX_CONCURRENT_RUNS }
+    }
 }
 
 impl Default for AgentSettings {
@@ -81,6 +102,7 @@ impl Default for AgentSettings {
             review: ReviewSettings::default(),
             system_prompt: None,
             orchestration: OrchestrationSettings::default(),
+            agents: AgentsSettings::default(),
         }
     }
 }
