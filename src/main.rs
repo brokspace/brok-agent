@@ -176,10 +176,16 @@ async fn run() -> anyhow::Result<()> {
                         }),
                         Err(e) => RunReply { error: Some(format!("malformed agent:run payload: {e}")), ..RunReply::default() },
                     };
+                    // A stopped run's answer never ends on its own: end it with
+                    // agent:ask.error so a client following the answer stream stops waiting.
+                    let stopped = reply.run.as_ref().filter(|r| r.state == runs::RunState::Stopped).map(|r| r.id);
                     let client = client.clone();
                     tokio::spawn(async move {
                         if let Err(e) = client.reply(&event, &reply).await {
                             tracing::warn!(error = %e, "cannot deliver the run reply");
+                        }
+                        if let Some(id) = stopped {
+                            ask::end_stopped(&client, id).await;
                         }
                     });
                 }

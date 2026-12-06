@@ -68,18 +68,22 @@ pub struct AgentSettings {
     pub agents: AgentsSettings,
 }
 
+/// Named runs working at once unless `agents.max_concurrent` says otherwise.
+pub const DEFAULT_MAX_CONCURRENT_RUNS: usize = 2;
+
 /// Named Brok Agent runs started over `agent:run`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct AgentsSettings {
-    /// Runs working at the same time; more wait in the queue. Defaults to the
-    /// threads available on this machine. 0 is read as 1.
+    /// Runs working at the same time; more wait in the queue. 0 is read as 1.
+    /// This is on top of the four `agent:ask` questions answered at once, so
+    /// the default stays small: a local model serves few calls at a time.
     pub max_concurrent: usize,
 }
 
 impl Default for AgentsSettings {
     fn default() -> Self {
-        Self { max_concurrent: std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get) }
+        Self { max_concurrent: DEFAULT_MAX_CONCURRENT_RUNS }
     }
 }
 

@@ -1,6 +1,10 @@
 //! Named Brok Agent runs: a question started under a name over `agent:run`,
 //! which can be listed, paused between steps, resumed and stopped. At most
-//! `agents.max_concurrent` work at once; more wait in a bounded queue.
+//! `agents.max_concurrent` work at once; more wait in a bounded queue. A run
+//! paused between steps gives its place back and queues again when resumed.
+//!
+//! Events are published while the run table is locked, so they reach the bus
+//! in the order the changes happened.
 //!
 //! Every change is published on `agent:run.event` as a `run` or `step` event
 //! (the step shape is the one of brok#152), so clients can follow runs live.
@@ -14,7 +18,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use brok_sdk::payload::{AskRequest, Payload};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::AbortHandle;
 use uuid::Uuid;
 
@@ -25,7 +29,7 @@ pub const AGENT_RUN_RESULT: &str = "agent:run.result";
 /// Run and step events ([`RunEvent`]).
 pub const AGENT_RUN_EVENT: &str = "agent:run.event";
 
-/// Runs that may wait for a place; one more is refused.
+/// Runs that may wait for a place, paused ones included; one more is refused.
 pub const MAX_QUEUED: usize = 64;
 /// Ended runs kept for `list`; the oldest are forgotten first.
 pub const MAX_ENDED: usize = 50;
@@ -303,6 +307,8 @@ struct Entry {
     paused: watch::Sender<bool>,
     task: Option<AbortHandle>,
     admitted: bool,
+    /// The place the run holds while admitted.
+    place: Option<OwnedSemaphorePermit>,
     step_started: Option<Instant>,
     /// Order of creation, for listing newest first.
     seq: u64,
@@ -399,28 +405,21 @@ impl Runs {
             };
             let seq = table.next_seq;
             table.next_seq += 1;
-            table
-                .entries
-                .insert(id, Entry { info: info.clone(), paused, task: None, admitted: false, step_started: None, seq });
+            table.entries.insert(
+                id,
+                Entry { info: info.clone(), paused, task: None, admitted: false, place: None, step_started: None, seq },
+            );
             table.forget_old();
-            info
+            // Published before the task exists, so `queued` always comes first.
+            self.changed(RunChange::Queued, info)
         };
-        // Published before the task exists, so `queued` always comes first.
-        let info = self.changed(RunChange::Queued, info);
         let control = Control { id, runs: self.clone(), paused: paused_rx.clone() };
         let work = work(control.clone());
-        let places = Arc::clone(&self.places);
         let runs = self.clone();
         let task = tokio::spawn(async move {
-            let _place = loop {
-                // A paused run does not take a place until it is resumed.
-                let _ = paused_rx.wait_for(|p| !p).await;
-                let place = Arc::clone(&places).acquire_owned().await.expect("the run places are never closed");
-                if !*paused_rx.borrow() {
-                    break place;
-                }
-            };
-            if !runs.admit(id) {
+            // Gives the place back however the task ends, even on a panic.
+            let _release = Release(runs.clone(), id);
+            if !runs.take_place(id, &mut paused_rx).await {
                 return;
             }
             work.await;
@@ -437,27 +436,35 @@ impl Runs {
         Ok(info)
     }
 
-    /// Marks `id` as holding a place; `false` when it ended meanwhile.
-    fn admit(&self, id: Uuid) -> bool {
-        let info = {
+    /// Waits until `id` is not paused and gets a place, then marks it running.
+    /// `false` when the run ended meanwhile.
+    async fn take_place(&self, id: Uuid, paused: &mut watch::Receiver<bool>) -> bool {
+        loop {
+            // A paused run does not take a place until it is resumed.
+            let _ = paused.wait_for(|p| !p).await;
+            let place = Arc::clone(&self.places).acquire_owned().await.expect("the run places are never closed");
             let mut table = self.lock();
             let Some(entry) = table.entries.get_mut(&id) else { return false };
-            if entry.info.state != RunState::Queued {
-                return false;
+            match entry.info.state {
+                RunState::Queued => {
+                    entry.admitted = true;
+                    entry.place = Some(place);
+                    entry.info.state = RunState::Running;
+                    entry.info.started_at_ms.get_or_insert_with(now_ms);
+                    self.changed(RunChange::Started, entry.info.clone());
+                    return true;
+                }
+                // Paused again while waiting: give the place back and wait.
+                RunState::Paused => {}
+                _ => return false,
             }
-            entry.admitted = true;
-            entry.info.state = RunState::Running;
-            entry.info.started_at_ms.get_or_insert_with(now_ms);
-            entry.info.clone()
-        };
-        self.changed(RunChange::Started, info);
-        true
+        }
     }
 
     /// Applies stop, pause or resume to `id`.
     pub fn act(&self, id: Uuid, action: Action) -> Result<RunInfo, RunError> {
-        let (info, change, step) = {
-            let mut table = self.lock();
+        let mut table = self.lock();
+        {
             let entry = table.entries.get_mut(&id).ok_or(RunError::Unknown(id))?;
             let next = transition(entry.info.state, action, entry.admitted)?;
             entry.info.state = next;
@@ -475,17 +482,30 @@ impl Runs {
                     if let Some(task) = entry.task.take() {
                         task.abort();
                     }
+                    entry.place = None;
+                    entry.admitted = false;
                     entry.info.ended_at_ms = Some(now_ms());
                     step = end_step(entry, StepState::Failed);
                     RunChange::Stopped
                 }
             };
-            (entry.info.clone(), change, step)
-        };
-        if let Some(step) = step {
-            self.publish(RunEvent::Step { run_id: id, step });
+            if let Some(step) = step {
+                self.publish(RunEvent::Step { run_id: id, step });
+            }
+            Ok(self.changed(change, entry.info.clone()))
         }
-        Ok(self.changed(change, info))
+    }
+}
+
+/// Frees the place of a run whose task ended, however it ended.
+struct Release(Runs, Uuid);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        if let Some(entry) = self.0.lock().entries.get_mut(&self.1) {
+            entry.place = None;
+            entry.admitted = false;
+        }
     }
 }
 
@@ -507,13 +527,26 @@ pub struct Control {
 
 impl Control {
     /// Ends the previous step, waits while the run is paused, then starts the
-    /// step `id`. This is where a pause takes effect.
+    /// step `id`. This is where a pause takes effect: a paused run gives its
+    /// place back here and queues for one again once resumed.
+    ///
+    /// `label` is an English fallback for display; clients translate by `id`.
     pub async fn step(&self, id: &str, kind: StepKind, label: &str) {
-        if let Some(Some(step)) = self.update(|entry| end_step(entry, StepState::Done)) {
-            self.runs.publish(RunEvent::Step { run_id: self.id, step });
-        }
+        let released = self.update(|entry| {
+            if let Some(step) = end_step(entry, StepState::Done) {
+                self.runs.publish(RunEvent::Step { run_id: self.id, step });
+            }
+            if entry.info.state == RunState::Paused && entry.admitted {
+                entry.place = None;
+                entry.admitted = false;
+                return true;
+            }
+            false
+        });
         let mut paused = self.paused.clone();
-        let _ = paused.wait_for(|p| !p).await;
+        if released == Some(true) && !self.runs.take_place(self.id, &mut paused).await {
+            return;
+        }
         let step = StepEvent {
             id: id.to_owned(),
             kind,
@@ -521,25 +554,21 @@ impl Control {
             state: StepState::Running,
             duration_ms: None,
         };
-        let started = self.update(|entry| {
-            if entry.info.state.is_ended() {
-                return false;
+        self.update(|entry| {
+            if !entry.info.state.is_ended() {
+                entry.info.step = Some(step.clone());
+                entry.step_started = Some(Instant::now());
+                self.runs.publish(RunEvent::Step { run_id: self.id, step });
             }
-            entry.info.step = Some(step.clone());
-            entry.step_started = Some(Instant::now());
-            true
         });
-        if started == Some(true) {
-            self.runs.publish(RunEvent::Step { run_id: self.id, step });
-        }
     }
 
     /// Ends the run as done, or failed with `error`. A run that already ended
     /// (stopped, or finished by its work) keeps its state.
     pub async fn finish(&self, outcome: Result<(), String>) {
-        let ended = self.update(|entry| {
+        self.update(|entry| {
             if entry.info.state.is_ended() {
-                return None;
+                return;
             }
             let ok = outcome.is_ok();
             let step = end_step(entry, if ok { StepState::Done } else { StepState::Failed });
@@ -547,14 +576,13 @@ impl Control {
             entry.info.error = outcome.clone().err();
             entry.info.ended_at_ms = Some(now_ms());
             entry.task = None;
-            Some((step, entry.info.clone(), ok))
-        });
-        if let Some(Some((step, info, ok))) = ended {
+            entry.place = None;
+            entry.admitted = false;
             if let Some(step) = step {
                 self.runs.publish(RunEvent::Step { run_id: self.id, step });
             }
-            self.runs.changed(if ok { RunChange::Finished } else { RunChange::Failed }, info);
-        }
+            self.runs.changed(if ok { RunChange::Finished } else { RunChange::Failed }, entry.info.clone());
+        });
         self.runs.lock().forget_old();
     }
 
@@ -708,7 +736,8 @@ mod tests {
         assert_eq!(run.state, RunState::Paused);
         assert_eq!(run.step.unwrap().state, StepState::Done, "the first step ended, the next waits");
 
-        assert_eq!(runs.act(id, Action::Resume).unwrap().state, RunState::Running);
+        // The paused run gave its place back, so it queues again.
+        assert_eq!(runs.act(id, Action::Resume).unwrap().state, RunState::Queued);
         tokio::time::timeout(Duration::from_secs(5), reached.notified()).await.unwrap();
         settle().await;
         assert_eq!(state(&runs, id), RunState::Done);
@@ -729,11 +758,107 @@ mod tests {
                 "Paused",
                 "search:Done",
                 "Resumed",
+                "Started",
                 "model:Running",
                 "model:Done",
                 "Finished"
             ]
         );
+    }
+
+    fn names(events: &mut mpsc::UnboundedReceiver<RunEvent>) -> Vec<String> {
+        let mut seen = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            seen.push(match event {
+                RunEvent::Run { event, run } => format!("{}:{event:?}", run.name),
+                RunEvent::Step { step, .. } => format!("{}:{:?}", step.id, step.state),
+            });
+        }
+        seen
+    }
+
+    #[tokio::test]
+    async fn a_run_paused_between_steps_lets_a_queued_run_work() {
+        let (runs, mut events) = runs(1);
+        let gate = Arc::new(Notify::new());
+        let g = Arc::clone(&gate);
+        let first = runs
+            .start("a".into(), move |control| async move {
+                control.step("search", StepKind::Read, "Search").await;
+                g.notified().await;
+                control.step("model", StepKind::Network, "Model").await;
+            })
+            .unwrap()
+            .id;
+        let second = runs.start("b".into(), |_| async {}).unwrap().id;
+        settle().await;
+        assert_eq!(state(&runs, second), RunState::Queued);
+        runs.act(first, Action::Pause).unwrap();
+        gate.notify_one();
+        settle().await;
+        assert_eq!(state(&runs, second), RunState::Done, "the paused run gave its place back");
+        assert_eq!(state(&runs, first), RunState::Paused);
+        runs.act(first, Action::Resume).unwrap();
+        settle().await;
+        assert_eq!(state(&runs, first), RunState::Done);
+        assert_eq!(
+            names(&mut events),
+            [
+                "a:Queued",
+                "b:Queued",
+                "a:Started",
+                "search:Running",
+                "a:Paused",
+                "search:Done",
+                "b:Started",
+                "b:Finished",
+                "a:Resumed",
+                "a:Started",
+                "model:Running",
+                "model:Done",
+                "a:Finished"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stopping_mid_step_fails_the_step_and_frees_the_place() {
+        let (runs, mut events) = runs(1);
+        let id = runs
+            .start("a".into(), |control| async move {
+                control.step("model", StepKind::Network, "Model").await;
+                std::future::pending::<()>().await;
+            })
+            .unwrap()
+            .id;
+        let next = runs.start("b".into(), |_| async {}).unwrap().id;
+        settle().await;
+        assert_eq!(runs.act(id, Action::Stop).unwrap().state, RunState::Stopped);
+        settle().await;
+        assert_eq!(state(&runs, next), RunState::Done);
+        let seen = names(&mut events);
+        let at = |name: &str| seen.iter().position(|s| s == name).unwrap();
+        assert!(at("model:Failed") < at("a:Stopped"));
+        assert!(at("a:Stopped") < at("b:Started"));
+    }
+
+    #[tokio::test]
+    async fn stop_racing_with_admission_never_runs_the_work() {
+        let (runs, _events) = runs(1);
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let r = Arc::clone(&ran);
+        let id = runs
+            .start("a".into(), move |_| async move { r.store(true, std::sync::atomic::Ordering::SeqCst) })
+            .unwrap()
+            .id;
+        // Stopped before its task was polled.
+        runs.act(id, Action::Stop).unwrap();
+        settle().await;
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(state(&runs, id), RunState::Stopped);
+        runs.start("b".into(), |_| async {}).unwrap();
+        settle().await;
+        assert_eq!(runs.list()[0].state, RunState::Done, "the place is free");
     }
 
     #[tokio::test]

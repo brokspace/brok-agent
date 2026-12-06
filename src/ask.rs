@@ -132,7 +132,8 @@ pub async fn handle(
 ) {
     let outcome = answer(&client, &request, &settings, &llm, members, &dirty, &classifier, control.as_ref()).await;
     if let Some(control) = &control {
-        control.finish(outcome.as_ref().map(|_| ()).map_err(|e| format!("{e:#}"))).await;
+        // Run events go to every subscriber: keep credentials out of the error.
+        control.finish(outcome.as_ref().map(|_| ()).map_err(|e| redact_secrets(&format!("{e:#}")).0)).await;
     }
     let sent = match outcome {
         Ok(done) => client.reply(&request, &done).await,
@@ -153,6 +154,24 @@ pub async fn refuse_busy(client: BrokClient, request: Event) {
         tracing::warn!(error = %e, "cannot deliver the busy reply");
     }
 }
+
+/// Ends the answer stream of a stopped run with `agent:ask.error`, sent with
+/// the run id as correlation id like the rest of its answer.
+pub async fn end_stopped(client: &BrokClient, run: uuid::Uuid) {
+    let sent = match Event::from_payload(&AskFailed { message: STOPPED.to_owned() }) {
+        Ok(mut event) => {
+            event.correlation_id = Some(run);
+            client.publish(event).await.map_err(anyhow::Error::from)
+        }
+        Err(e) => Err(e.into()),
+    };
+    if let Err(e) = sent {
+        tracing::warn!(error = %e, "cannot end the answer of a stopped run");
+    }
+}
+
+/// The `agent:ask.error` message of a stopped run.
+pub const STOPPED: &str = "stopped";
 
 /// How the question is answered: what it asks for, else the setting. Only with
 /// orchestration on; asking for a workflow while it is off is an error, not a
