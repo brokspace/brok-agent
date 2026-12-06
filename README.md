@@ -85,7 +85,7 @@ shards:
 | `max_context_chars` | `24000` | Context budget sent to the model, in characters. Used when `context.max_input_tokens` is unset. |
 | `context.max_input_tokens` | unset | Estimated tokens the whole prompt may use. Turns on token budgeting (below). |
 | `context.reserved_output_tokens` | unset | Sent as `max_tokens` when the provider sets none (token budgeting only). |
-| `context.max_history_tokens` | `1200` | Share of the budget for earlier turns: recent questions are kept first, long answers are shortened. |
+| `context.max_history_tokens` | `1200` | Share of the budget for earlier turns: recent questions are kept first, long answers are shortened. Turns left out are not dropped silently: the first message starts with a note such as `[8 earlier turns not included]`, and a note of that form sent by the client (as `brok chat` adds) is added to the count. |
 | `context.deduplicate` | `true` | Drop chunks overlapping a better ranked one (same file and lines, or same text). |
 | `context.adaptive_retrieval` | `true` | With a token budget, fetch twice the chunks and keep the best that fit. |
 | `context.prefer_modified` | `true` | With adaptive retrieval, rank chunks of the files you are changing (uncommitted) and their tests a little higher. A boost, not a jump: a clearly better hit elsewhere still wins. |
@@ -169,6 +169,13 @@ shards:
 | requests | `index:search` | `SearchRequest` → `SearchResults`, answered by the core |
 
 Payload types are defined in [`brok-sdk`](https://github.com/brokspace/brok-sdk).
+
+`agent:ask` is also how brok asks a model during a review: `brok review --report --with-model` sends one
+request with `context_chunks: 0`, no skill and no history, and asks for the `single` workflow when
+orchestration is on, so only the chosen provider receives the diff. brok never calls a model itself. What is
+sent where is in [Model review](https://github.com/brokspace/brok/blob/staging/docs/pr-intelligence/report.md#model-review).
+A per-shard provider (`llm.roles` with `shard:<name>`) is planned in
+[#122](https://github.com/brokspace/brok-agent/issues/122).
 
 Four questions are answered at once and 28 more wait their turn. Beyond that the requester gets
 `agent:ask.error` saying the agent is busy, so a burst cannot start unbounded searches and model calls.
