@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-06
+
 ### Added
 
 - Named runs over `agent:run`: start a question under a name, list runs, pause them between steps, resume and stop them, with run and step events on `agent:run.event` (the step shape of [brok#152](https://github.com/brokspace/brok/issues/152)). At most `agents.max_concurrent` run at once (default: 2, on top of the four `agent:ask` places) and up to 64 more queue. A run paused between steps gives its place back, and a stopped run ends its answer with `agent:ask.error`. The manifest now subscribes to `agent:run` and publishes `agent:run.*` ([#123](https://github.com/brokspace/brok-agent/issues/123)).
