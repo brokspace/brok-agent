@@ -300,6 +300,27 @@ async fn recommend(
     got.recommendation()
 }
 
+/// The request as it is answered: one that names no provider gets the one
+/// `llm.roles` has for the shard that sent it (`shard:<name>`), as if it had
+/// named it. `sender` is the event's `source`, which the bus stamps with the
+/// authenticated name, so a shard cannot pass for another. A provider the
+/// agent was not given is an error: answering with another model could send
+/// the question somewhere the user did not mean it to go.
+fn for_sender(mut ask: AskRequest, sender: &str, llm: &LlmConfig) -> anyhow::Result<AskRequest> {
+    if ask.provider.is_none()
+        && let Some(name) = llm.shard_provider(sender)
+    {
+        anyhow::ensure!(
+            llm.providers.contains_key(name),
+            "llm.roles.shard:{sender} names `{name}`, which brok-agent was not given: check llm.providers in \
+             brok.yml, and run `brok trust` if it waits for your approval"
+        );
+        tracing::info!(shard = sender, provider = name, "answering with the shard's model");
+        ask.provider = Some(name.to_owned());
+    }
+    Ok(ask)
+}
+
 /// The provider that answers: with orchestration on, the one routing picks
 /// (and logs why); otherwise the requested one, else `llm.default`, as before.
 fn choose_provider<'a>(
@@ -365,7 +386,7 @@ async fn answer_one(
     steps: Steps<'_>,
     collect: &mut Option<String>,
 ) -> anyhow::Result<AskDone> {
-    let ask = ask.clone();
+    let ask = for_sender(ask.clone(), &request.source, llm)?;
     let control = match steps {
         Steps::Ask(control) => control,
         Steps::Quiet => None,
@@ -1589,6 +1610,58 @@ pub(crate) mod tests {
         assert_eq!(recommend(&settings, &llm, &named, &classifier).await, None, "a named provider wins");
         let got = recommend(&settings, &llm, &ask, &classifier).await;
         assert_eq!(choose_provider(&settings, &llm, &ask, got).unwrap().0, "other");
+    }
+
+    fn shard_llm(roles: &[(&str, &str)]) -> LlmConfig {
+        LlmConfig::from_value(&serde_json::json!({
+            "default": "main",
+            "providers": {
+                "main": { "base_url": "http://localhost:1/v1", "model": "m" },
+                "other": { "base_url": "http://localhost:2/v1", "model": "o" },
+                "agent-cli": { "kind": "cli", "command": "claude" },
+            },
+            "roles": roles.iter().copied().collect::<std::collections::BTreeMap<_, _>>(),
+        }))
+        .unwrap()
+    }
+
+    /// The provider that answers `request` sent by `sender`.
+    fn answering(settings: &AgentSettings, llm: &LlmConfig, sender: &str, request: AskRequest) -> String {
+        let request = for_sender(request, sender, llm).unwrap();
+        choose_provider(settings, llm, &request, None).unwrap().0.to_owned()
+    }
+
+    #[test]
+    fn a_shard_gets_its_model_and_everyone_else_the_default() {
+        let llm = shard_llm(&[("shard:acme", "other"), ("shard:notes", "agent-cli"), ("reviewer", "other")]);
+        let settings = AgentSettings::default();
+        let from = |sender: &str| answering(&settings, &llm, sender, ask("q"));
+        assert_eq!(from("acme"), "other");
+        assert_eq!(from("notes"), "agent-cli", "an agent CLI too");
+        for unmapped in ["billing", "operator", "", "acm", "acme-2", "reviewer"] {
+            assert_eq!(from(unmapped), "main", "{unmapped}");
+        }
+        let named = AskRequest { provider: Some("main".into()), ..ask("q") };
+        assert_eq!(answering(&settings, &llm, "acme", named), "main", "a named provider wins");
+    }
+
+    #[test]
+    fn a_shards_model_goes_before_the_orchestration_rules() {
+        let llm = shard_llm(&[("shard:acme", "agent-cli"), ("reviewer", "other")]);
+        let mut settings = AgentSettings::default();
+        settings.orchestration.enabled = true;
+        settings.orchestration.rules =
+            vec![crate::settings::Rule { skill: None, min_chars: None, role: Role::Reviewer }];
+        assert_eq!(answering(&settings, &llm, "billing", ask("q")), "other", "the rule");
+        assert_eq!(answering(&settings, &llm, "acme", ask("q")), "agent-cli");
+    }
+
+    #[test]
+    fn a_shards_model_the_agent_was_not_given_is_an_error_not_the_default() {
+        let llm = shard_llm(&[("shard:acme", "waiting-for-trust")]);
+        let error = for_sender(ask("q"), "acme", &llm).unwrap_err().to_string();
+        assert!(error.contains("llm.roles.shard:acme") && error.contains("brok trust"), "{error}");
+        assert!(for_sender(ask("q"), "billing", &llm).unwrap().provider.is_none());
     }
 
     #[test]
