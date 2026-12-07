@@ -18,6 +18,8 @@ mod review;
 mod runs;
 mod sequence;
 mod settings;
+#[cfg(all(test, unix))]
+mod test_script;
 mod tracker;
 mod watch;
 

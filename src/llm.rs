@@ -858,11 +858,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_cli_provider_answers_through_the_same_client() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let cli = dir.path().join("claude");
-        std::fs::write(&cli, "#!/bin/sh\nprintf 'got: '; cat\n").unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script::write(&cli, "#!/bin/sh\nprintf 'got: '; cat\n");
         let provider: LlmProvider = serde_json::from_value(serde_json::json!({
             "kind": "cli", "command": "claude", "path": cli.to_string_lossy(), "model": "default"
         }))
@@ -873,7 +871,7 @@ mod tests {
         assert_eq!(answer, "got: hi");
         assert_eq!(client.meter().total(), None, "a CLI reports no usage");
 
-        std::fs::write(&cli, "#!/bin/sh\necho 'please log in' >&2\nexit 2\n").unwrap();
+        crate::test_script::write(&cli, "#!/bin/sh\necho 'please log in' >&2\nexit 2\n");
         let error = client.complete(&[Message::user("hi")]).await.unwrap_err();
         let message = explain(&error, "claude", &provider);
         assert!(message.contains("the agent CLI of `claude` failed") && message.contains("Run `claude`"), "{message}");
