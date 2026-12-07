@@ -109,21 +109,27 @@ event only makes the agent run its usual scan.
 
 ### When a hosted model runs out
 
-`llm.fallback` names a provider **on this machine** that answers when another one refuses because of a quota
-or rate limit. It is off unless set, and needs brok 0.17 or newer.
+`llm.fallback` names a provider **on this machine**, or an ordered list of them, that answers when the one
+asked cannot. It is off unless set, and needs brok 0.17 or newer (a list needs a brok that accepts it,
+[brok#419](https://github.com/brokspace/brok/issues/419)).
 
 ```yaml
 llm:
   default: anthropic
-  fallback: ollama
+  fallback: ollama          # or [lmstudio, ollama], tried in that order
   providers:
     ollama: { base_url: http://localhost:11434/v1, model: qwen2.5-coder:7b, max_input_tokens: 6000 }
     anthropic: { base_url: https://api.anthropic.com/v1, model: claude-sonnet-5-5, api_key_env: ANTHROPIC_API_KEY }
 ```
 
-- Only HTTP 429 and 402, and the matching "out of credit" or "rate limit" messages, switch, and only before
-  the answer starts. Any other failure is reported as before.
-- The fallback must be on a loopback address: a question is never sent to another hosted provider.
+- The next one is asked, only before the answer starts, when a model is **out of quota or rate limited** (HTTP
+  429 or 402, or an "out of credit" or "rate limit" message), **unreachable** (the connection fails or closes
+  without a response, HTTP 502 or 503) or **times out** (nothing from the server for 120 s, HTTP 408 or 504).
+  Any other failure is reported and ends the question.
+- The last model has no 120 s limit, so without fallbacks nothing changes. Anything the server sends
+  (keep-alives, reasoning) counts, so a model that is working is not abandoned.
+- Every fallback must be on a loopback address: a question is never sent to another hosted provider.
+- Review and panel workflows ask the provider of each step only.
 - The prompt is rebuilt for the local model: `providers.<name>.max_input_tokens`, or 6000 estimated tokens.
 - `AskDone` names the provider and model that answered.
 

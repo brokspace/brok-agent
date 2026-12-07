@@ -243,7 +243,8 @@ mod tests {
         let llm = LlmConfig {
             default: servers[0].0.to_owned(),
             providers,
-            fallback: None,
+            fallback: Vec::new(),
+            fallback_chain: Vec::new(),
             roles: roles.iter().map(|(r, p)| ((*r).to_owned(), (*p).to_owned())).collect(),
         };
         (llm, seen)
