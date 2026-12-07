@@ -12,6 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Added
 
+- A model per shard: `llm.roles` `shard:<name>` names the provider, an agent CLI included, that answers that shard's `agent:ask` requests and the named runs it starts. A request that names a provider keeps it; a shard without an entry is answered as before; an entry naming a provider the agent was not given fails the question instead of asking another model. It needs a brok that accepts these keys, and only picks a model: nothing of the shard is executed ([#122](https://github.com/brokspace/brok-agent/issues/122)).
 - `llm.fallback` can be an ordered chain of models on this machine ([brok#419](https://github.com/brokspace/brok/issues/419)): they are asked in order, each only if it is on a loopback address. brok hands over the first name in `llm.fallback` and the whole list in `llm.fallback_chain`; a list in `fallback` is read too.
 
 ### Changed

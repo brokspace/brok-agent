@@ -333,6 +333,7 @@ pub struct LlmConfig {
     /// precedence over `fallback`.
     pub fallback_chain: Vec<String>,
     /// Which provider serves a role (`llm.roles`); unset roles use `default`.
+    /// `shard:<name>` keys name the model of one shard's questions.
     pub roles: BTreeMap<String, String>,
 }
 
@@ -450,6 +451,12 @@ impl LlmConfig {
             .filter(|(_, provider)| provider.runs_here())
             .map(|(name, provider)| (name.as_str(), provider))
             .collect()
+    }
+
+    /// The provider `llm.roles` names for the questions of the shard `name`
+    /// (`shard:<name>`).
+    pub fn shard_provider(&self, name: &str) -> Option<&str> {
+        self.roles.get(&format!("shard:{name}")).map(String::as_str)
     }
 
     /// Picks `requested`, else the default provider, else the only one.
