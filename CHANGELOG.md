@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Fixed
+
+- Tests that run a fake agent CLI write it from a child process, so they no longer fail now and then with "Text file busy" when another test starts a process at the same moment.
+
 ### Added
 
 - `llm.fallback` can be an ordered chain of models on this machine ([brok#419](https://github.com/brokspace/brok/issues/419)): they are asked in order, each only if it is on a loopback address. brok hands over the first name in `llm.fallback` and the whole list in `llm.fallback_chain`; a list in `fallback` is read too.
