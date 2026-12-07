@@ -409,11 +409,11 @@ async fn answer_one(
         hits = deduplicate(hits);
     }
 
-    let fallback = llm.fallback_for(provider_name).map(|(name, provider)| Target {
-        name,
-        provider,
-        settings: tuned(settings, provider, true),
-    });
+    let fallbacks: Vec<Target<'_>> = llm
+        .fallbacks_for(provider_name)
+        .into_iter()
+        .map(|(name, provider)| Target { name, provider, settings: tuned(settings, provider, true) })
+        .collect();
     if let Some(control) = control {
         control.step("model", StepKind::Network, &format!("Ask {provider_name}")).await;
     }
@@ -421,7 +421,7 @@ async fn answer_one(
         let run = Run { llm, settings, ask: &ask, hits: &hits, system: &system, workflow };
         workflow::run(&run).await?
     } else {
-        open_with_fallback(primary, fallback, &system, &ask, &hits).await?
+        open_with_fallback(primary, fallbacks, &system, &ask, &hits, FIRST_RESPONSE_TIMEOUT).await?
     };
     let mut delta = answer.first.take();
     while let Some(text) = delta {
@@ -491,37 +491,66 @@ pub(crate) struct Prepared {
     pub(crate) sources: Vec<SourceRef>,
 }
 
-/// Asks `primary`; when it is out of quota or rate limited before answering,
-/// asks `fallback`.
+/// How long a model that has a next one in line may send nothing before it is
+/// given up on.
+const FIRST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Asks `primary`, then each of `fallbacks` in order, moving on only when one
+/// fails before answering in a way [`LlmError::trigger`] names: out of quota,
+/// unreachable or silent for `wait`. The last one is waited for without that
+/// limit, so an answer without fallbacks is asked for as before.
 async fn open_with_fallback(
     primary: Target<'_>,
-    fallback: Option<Target<'_>>,
+    fallbacks: Vec<Target<'_>>,
     system: &str,
     ask: &AskRequest,
     hits: &[SearchHit],
+    wait: Duration,
 ) -> anyhow::Result<Opened> {
-    let name = primary.name;
-    let provider = primary.provider;
-    let error = match open(&primary, system, ask, hits).await {
-        Ok(opened) => return Ok(opened),
-        Err(error) => error,
-    };
-    let Some(fallback) = fallback.filter(|_| error.out_of_quota()) else {
-        return Err(anyhow::anyhow!(explain(&error, name, provider)));
-    };
-    tracing::warn!(provider = name, fallback = fallback.name, "out of quota or rate limited; asking the fallback");
-    open(&fallback, system, ask, hits).await.map_err(|e| {
-        anyhow::anyhow!(
-            "`{name}` is out of quota or rate limited, and the fallback failed: {}",
-            explain(&e, fallback.name, fallback.provider)
-        )
-    })
+    let mut targets = fallbacks;
+    targets.insert(0, primary);
+    let mut passed: Vec<String> = Vec::new();
+    let mut position = 0;
+    loop {
+        // In range: `primary` is first, and the last one returns.
+        let target = &targets[position];
+        let next = targets.get(position + 1);
+        let error = match open(target, system, ask, hits, next.map(|_| wait)).await {
+            Ok(opened) => return Ok(opened),
+            Err(error) => error,
+        };
+        match (error.trigger(), next) {
+            (Some(trigger), Some(next)) => {
+                tracing::warn!(
+                    provider = target.name,
+                    fallback = next.name,
+                    "{}; asking the fallback",
+                    trigger.describe()
+                );
+                passed.push(format!("`{}` {}", target.name, trigger.describe()));
+                position += 1;
+            }
+            _ => {
+                let failure = explain(&error, target.name, target.provider);
+                return Err(match passed.is_empty() {
+                    true => anyhow::anyhow!(failure),
+                    false => anyhow::anyhow!("{}, and the fallback failed: {failure}", passed.join(", ")),
+                });
+            }
+        }
+    }
 }
 
 /// Builds the prompt for `target`, sends it and waits for the answer to
 /// start, so that a refusal can still be answered by another model.
-async fn open(target: &Target<'_>, system: &str, ask: &AskRequest, hits: &[SearchHit]) -> Result<Opened, LlmError> {
-    start(prepare(target, system, ask, hits)?).await
+async fn open(
+    target: &Target<'_>,
+    system: &str,
+    ask: &AskRequest,
+    hits: &[SearchHit],
+    limit: Option<Duration>,
+) -> Result<Opened, LlmError> {
+    start_within(prepare(target, system, ask, hits)?, limit).await
 }
 
 /// Fits the prompt to what `target` takes.
@@ -564,10 +593,15 @@ pub(crate) fn prepare(
 
 /// Sends a prepared prompt and waits for the answer to start.
 pub(crate) async fn start(prepared: Prepared) -> Result<Opened, LlmError> {
+    start_within(prepared, None).await
+}
+
+/// [`start`], giving up on a server that sends nothing for `limit`.
+async fn start_within(prepared: Prepared, limit: Option<Duration>) -> Result<Opened, LlmError> {
     let usage = prepared.client.meter();
-    let mut rest: Deltas = Box::pin(prepared.client.stream(&prepared.messages).await?);
+    let mut rest: Deltas = Box::pin(prepared.client.stream_within(&prepared.messages, limit).await?);
     let first = match rest.next().await {
-        Some(Err(error)) if error.out_of_quota() => return Err(error),
+        Some(Err(error)) if error.trigger().is_some() => return Err(error),
         first => first,
     };
     Ok(Opened {
@@ -1062,6 +1096,11 @@ pub(crate) mod tests {
 
     /// A model server that gives one fixed response and keeps what it got.
     pub(crate) async fn model_server(response: String) -> (LlmProvider, Arc<std::sync::Mutex<String>>) {
+        slow_model_server(response, Duration::ZERO).await
+    }
+
+    /// [`model_server`] that thinks for `delay` before it answers.
+    async fn slow_model_server(response: String, delay: Duration) -> (LlmProvider, Arc<std::sync::Mutex<String>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let provider = LlmProvider {
@@ -1093,6 +1132,7 @@ pub(crate) mod tests {
                     }
                 }
                 *kept.lock().unwrap() = String::from_utf8_lossy(&request).into_owned();
+                tokio::time::sleep(delay).await;
                 let _ = socket.write_all(response.as_bytes()).await;
                 let _ = socket.shutdown().await;
             }
@@ -1109,6 +1149,15 @@ pub(crate) mod tests {
     }
 
     async fn ask_with(primary: &LlmProvider, fallback: Option<&LlmProvider>) -> anyhow::Result<(String, String)> {
+        let chain: Vec<(&str, &LlmProvider)> = fallback.into_iter().map(|f| ("local", f)).collect();
+        ask_chain(primary, &chain, Duration::from_secs(30)).await
+    }
+
+    async fn ask_chain(
+        primary: &LlmProvider,
+        chain: &[(&str, &LlmProvider)],
+        wait: Duration,
+    ) -> anyhow::Result<(String, String)> {
         let settings = AgentSettings::default();
         let target =
             |name, provider, is_fallback| Target { name, provider, settings: tuned(&settings, provider, is_fallback) };
@@ -1116,10 +1165,11 @@ pub(crate) mod tests {
         let hits = vec![hit("a.rs", &"a".repeat(15_000)), hit("b.rs", &"b".repeat(8_000))];
         let mut opened = open_with_fallback(
             target("hosted", primary, false),
-            fallback.map(|f| target("local", f, true)),
+            chain.iter().map(|&(name, provider)| target(name, provider, true)).collect(),
             "sys",
             &ask("q"),
             &hits,
+            wait,
         )
         .await?;
         let mut text = String::new();
@@ -1146,8 +1196,102 @@ pub(crate) mod tests {
         }
     }
 
+    /// A provider nothing listens for: the port was just free.
+    fn nobody_listening() -> LlmProvider {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        LlmProvider { base_url: format!("http://127.0.0.1:{port}/v1"), model: "m".into(), ..Default::default() }
+    }
+
+    /// A server that takes the request and then says nothing; with `headers`,
+    /// only after announcing a streamed answer. Keeps it open until dropped.
+    async fn silent_server(headers: bool) -> (LlmProvider, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0; 4096];
+            let _ = socket.read(&mut buffer).await;
+            if headers {
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                let _ = socket.write_all(head.as_bytes()).await;
+            }
+            std::future::pending::<()>().await;
+        });
+        (LlmProvider { base_url: url, model: "m".into(), ..Default::default() }, server)
+    }
+
+    fn words(text: &str) -> String {
+        streamed(&format!(r#"{{"choices":[{{"delta":{{"content":"{text}"}}}}]}}"#))
+    }
+
     #[tokio::test]
-    async fn only_quota_errors_with_a_fallback_switch() {
+    async fn quota_errors_move_down_the_chain() {
+        let (hosted, _) = model_server(reply("402 Payment Required", "")).await;
+        let (first, _) = model_server(reply("429 Too Many Requests", "")).await;
+        let (second, _) = model_server(words("second")).await;
+        let got = ask_chain(&hosted, &[("a", &first), ("b", &second)], Duration::from_secs(30)).await.unwrap();
+        assert_eq!(got, ("b".to_owned(), "second".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_model_moves_down_the_chain() {
+        let (gateway, _) = model_server(reply("502 Bad Gateway", "")).await;
+        let (unavailable, _) = model_server(reply("503 Service Unavailable", "loading model")).await;
+        // The connection closes without a response.
+        let (hangs_up, _) = model_server(String::new()).await;
+        for primary in [nobody_listening(), gateway, unavailable, hangs_up] {
+            let gone = nobody_listening();
+            let (second, _) = model_server(words("second")).await;
+            let got = ask_chain(&primary, &[("a", &gone), ("b", &second)], Duration::from_secs(30)).await.unwrap();
+            assert_eq!(got, ("b".to_owned(), "second".to_owned()), "{}", primary.base_url);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_silent_model_times_out_and_moves_down_the_chain() {
+        let wait = Duration::from_millis(300);
+        let (request_timeout, _) = model_server(reply("408 Request Timeout", "")).await;
+        let (gateway_timeout, _) = model_server(reply("504 Gateway Timeout", "")).await;
+        let (mute, mute_server) = silent_server(false).await;
+        let (stalled, stalled_server) = silent_server(true).await;
+        for primary in [request_timeout, gateway_timeout, mute, stalled] {
+            let (local, _) = model_server(words("from here")).await;
+            let chain = [("local", &local)];
+            let asked = ask_chain(&primary, &chain, wait);
+            let got = tokio::time::timeout(Duration::from_secs(20), asked).await.expect("gave up waiting").unwrap();
+            assert_eq!(got, ("local".to_owned(), "from here".to_owned()));
+        }
+        mute_server.abort();
+        stalled_server.abort();
+    }
+
+    #[tokio::test]
+    async fn the_last_model_is_waited_for_without_the_limit() {
+        let (slow, _) = slow_model_server(words("slow"), Duration::from_millis(600)).await;
+        let got = ask_chain(&nobody_listening(), &[("local", &slow)], Duration::from_millis(100)).await.unwrap();
+        assert_eq!(got, ("local".to_owned(), "slow".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn a_chain_that_runs_out_says_what_happened_to_each_model() {
+        let (limited, _) = model_server(reply("429 Too Many Requests", "")).await;
+        let (gone, last) = (nobody_listening(), nobody_listening());
+        let error = ask_chain(&limited, &[("a", &gone), ("b", &last)], Duration::from_secs(30)).await.unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains("`hosted` is out of quota or rate limited, `a` cannot be reached"), "{error}");
+        assert!(error.contains("cannot reach the model `b`"), "{error}");
+
+        // An error that is none of the triggers ends the chain where it is.
+        let (broken, _) = model_server(reply("404 Not Found", "")).await;
+        let (spare, asked) = model_server(words("x")).await;
+        let error = ask_chain(&limited, &[("a", &broken), ("b", &spare)], Duration::from_secs(30)).await.unwrap_err();
+        assert!(error.to_string().contains("has no model"), "{error}");
+        assert!(asked.lock().unwrap().is_empty(), "the next one was not asked");
+    }
+
+    #[tokio::test]
+    async fn only_the_triggers_switch_and_only_with_a_fallback() {
         let (local, asked) = model_server(streamed(r#"{"choices":[{"delta":{"content":"x"}}]}"#)).await;
         let (broken, _) = model_server(reply("500 Internal Server Error", "boom")).await;
         let error = ask_with(&broken, Some(&local)).await.unwrap_err().to_string();
@@ -1423,7 +1567,8 @@ pub(crate) mod tests {
         let llm = LlmConfig {
             default: "main".into(),
             providers: [("main".to_owned(), provider.clone()), ("other".to_owned(), provider)].into(),
-            fallback: None,
+            fallback: Vec::new(),
+            fallback_chain: Vec::new(),
             roles: [("reviewer".to_owned(), "other".to_owned())].into(),
         };
         let classifier = Classifier::default();

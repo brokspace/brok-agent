@@ -225,7 +225,8 @@ mod tests {
                 ("local".into(), provider("http://localhost:11434/v1", "small")),
                 ("hosted".into(), provider("https://llm.example.com/v1", "big")),
             ]),
-            fallback: None,
+            fallback: Vec::new(),
+            fallback_chain: Vec::new(),
             roles: roles.iter().map(|(r, p)| ((*r).to_owned(), (*p).to_owned())).collect(),
         }
     }
@@ -331,8 +332,13 @@ mod tests {
         let llm = llm(&[("reviewer", "gone")]);
         let error = pick(&llm, &on(), Explicit { role: Some(Role::Reviewer), provider: None }, None).unwrap_err();
         assert!(error.to_string().contains("not a configured provider"), "{error}");
-        let none =
-            LlmConfig { default: String::new(), providers: BTreeMap::new(), fallback: None, roles: BTreeMap::new() };
+        let none = LlmConfig {
+            default: String::new(),
+            providers: BTreeMap::new(),
+            fallback: Vec::new(),
+            fallback_chain: Vec::new(),
+            roles: BTreeMap::new(),
+        };
         assert!(route(&none, &on(), Task::default(), Explicit::default(), None).is_err());
     }
 

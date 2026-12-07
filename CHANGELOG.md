@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+
+- `llm.fallback` can be an ordered chain of models on this machine ([brok#419](https://github.com/brokspace/brok/issues/419)): they are asked in order, each only if it is on a loopback address. brok hands over the first name in `llm.fallback` and the whole list in `llm.fallback_chain`; a list in `fallback` is read too.
+
+### Changed
+
+- The fallback now also takes over when the provider asked is unreachable (the connection fails or closes without a response, HTTP 502 or 503) or times out (nothing from the server for 120 seconds, HTTP 408 or 504), not only when it is out of quota or rate limited. It still switches only before the answer starts, and only to a model on this machine. Without a fallback, and for the last model of a chain, nothing changes.
+
 ## [0.10.0] - 2026-12-06
 
 ### Added

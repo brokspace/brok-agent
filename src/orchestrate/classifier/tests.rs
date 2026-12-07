@@ -53,7 +53,8 @@ pub(super) fn llm(roles: &[(&str, &str)]) -> LlmConfig {
     LlmConfig {
         default: "local".into(),
         providers: BTreeMap::from([("local".into(), provider)]),
-        fallback: None,
+        fallback: Vec::new(),
+        fallback_chain: Vec::new(),
         roles: roles.iter().map(|(r, p)| ((*r).to_owned(), (*p).to_owned())).collect(),
     }
 }
