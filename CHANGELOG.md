@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-08
+
 ### Fixed
 
 - Tests that run a fake agent CLI write it from a child process, so they no longer fail now and then with "Text file busy" when another test starts a process at the same moment.
