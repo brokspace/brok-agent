@@ -42,7 +42,8 @@
     "review:result",
     "agent:ask.*",
     "agent:run.*",
-    "index:search"
+    "index:search",
+    "index:pack"
   ],
   "build": {
     "command": [
