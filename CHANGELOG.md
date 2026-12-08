@@ -11,6 +11,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Answers use a [Context Pack](README.md#context-packs) of the question: the decisions, constraints, risks, conventions, code and recent commits brok finds for it, with their marks, so stale or superseded knowledge is never shown as current. It takes up to half of the context budget, the search results keep the rest, and its files are listed in the sources of the answer. It needs a brok that offers Context Packs over the bus; with an older one, without an index or with an empty pack, questions are answered as before and the log, the run's `pack` step and `AskDone.pack` say why. Turn it off with `context.pack: false` ([#115](https://github.com/brokspace/brok-agent/issues/115)).
 - **New manifest permission:** the agent now publishes `index:pack`. The agent that comes with brok is approved with it; installing a new version from git or a folder shows the permission before you approve ([#115](https://github.com/brokspace/brok-agent/issues/115)).
 
+## [0.11.2] - 2026-12-08
+
+### Security
+
+- The pre-indexation review read a changed file through symbolic links, so a repository could commit a link to a file of yours (a key in your home folder, for example), or turn a folder into one, and the review sent that file to the model. The review now follows no link below the workspace root, and the change tracker no longer watches what a link points to (GHSA-35jm-f3vx-v38w).
+
+**After upgrading:** update brok too, whose indexer followed the same links (GHSA-5hxf-mhjh-p73p). If `shards.brok-agent.settings.review.enabled` was `true` in a repository you did not write, look for links in it (`git ls-files -s | grep '^120000'`, in its history too) and treat what they point to as sent to the model provider.
+
 ## [0.11.1] - 2026-12-08
 
 ### Security

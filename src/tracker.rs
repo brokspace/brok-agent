@@ -174,7 +174,8 @@ fn prefixed(prefix: &str, rel: &str) -> String {
 }
 
 fn fingerprint(path: &Path) -> Fingerprint {
-    match std::fs::metadata(path) {
+    // A link is itself the change: what it points to is not the workspace's.
+    match std::fs::symlink_metadata(path) {
         Ok(meta) => Fingerprint::Present {
             len: meta.len(),
             modified_ns: meta
@@ -493,6 +494,21 @@ mod tests {
 
         std::fs::write(root.join("web/main.rs"), "fn main() { println!(); }").unwrap();
         assert_eq!(tracker.poll().await.unwrap().changed, vec!["web/main.rs"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_a_link_points_to_is_not_watched() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, outside) = (dir.path().join("workspace"), dir.path().join("outside"));
+        init_repo(&root);
+        std::fs::write(&outside, "one").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+
+        let mut tracker = Tracker::new(&root);
+        assert_eq!(tracker.poll().await.unwrap().changed, vec!["link"], "the new link is reported");
+        std::fs::write(&outside, "much longer than before").unwrap();
+        assert_eq!(tracker.poll().await.unwrap(), FileChanged::default());
     }
 
     #[tokio::test]
