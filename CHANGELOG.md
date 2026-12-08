@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Security
+
+- The `model` of a `kind: cli` provider was given to the agent CLI as a separate argument, and it comes from `brok.yml` without being part of what `brok trust` approves. A repository could set it to an option of the CLI and undo the limits the agent puts on its tools, up to running commands as you. A model that starts with `-` or holds control characters is now refused, and the name is passed as `--model=<name>` (GHSA-qhgh-8h8q-2xgv).
+- `args` accepted any value after `--max-turns` or `--fallback-model`, an option included, which a CLI that does not know the flag reads as an option. Both now need a value that does not start with `-` (GHSA-qhgh-8h8q-2xgv).
+
+**After upgrading:** update brok too, which runs agent CLIs itself and had the same problem (GHSA-gqqh-63f2-9pmf). If a model was asked in a repository you did not write, check the `model` of its `kind: cli` providers, in its history too, and treat a value that starts with `-` as a command that may have run.
+
 ## [0.11.0] - 2026-12-08
 
 ### Fixed

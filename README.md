@@ -151,8 +151,10 @@ llm:
 ```
 
 - `command` is `claude`, `codex`, `gemini` or `qwen`; `path` (absolute, a file or the folder holding it) wins over
-  `PATH`; `model` empty or `default` keeps the CLI's own. `args` may only hold `--verbose`, `--debug`, `--fallback-model`
-  and `--max-turns`; anything else (`--yolo`, `--dangerously-skip-permissions`, `--sandbox`, `-c`, ...) is refused.
+  `PATH`; `model` empty or `default` keeps the CLI's own. A `model` that starts with `-` or holds control characters is
+  refused, and the name reaches the CLI as a single `--model=<name>` argument. `args` may only hold `--verbose`, `--debug`,
+  `--fallback-model` and `--max-turns`, the last two with a value that does not start with `-`; anything else (`--yolo`,
+  `--dangerously-skip-permissions`, `--sandbox`, `-c`, ...) is refused.
 - The CLI runs as a subprocess in the workspace root, the prompt (context, history and question, secrets masked)
   on stdin; what it prints is streamed as the answer. A CLI inside the workspace is refused, and `BROK_*`
   variables (the bus token) are not passed on. The rest of the environment is, including unrelated `*_API_KEY`

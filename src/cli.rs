@@ -127,8 +127,8 @@ pub fn arguments(id: &str, model: &str) -> Vec<String> {
         _ => owned(&["--approval-mode", "default", "--prompt", STDIN_PROMPT]),
     };
     if let Some(model) = model {
-        args.push(if id == "codex" { "-m" } else { "--model" }.into());
-        args.push(model.to_owned());
+        // One argument, so the CLI never reads the name as an option of its own.
+        args.push(format!("--model={model}"));
     }
     if id == "codex" {
         // `-` reads the prompt from stdin.
@@ -228,7 +228,23 @@ fn outside_workspace(program: &Path, cwd: &Path) -> Result<(), LlmError> {
 const ALLOWED_ARGS: [(&str, bool); 4] =
     [("--verbose", false), ("--debug", false), ("--fallback-model", true), ("--max-turns", true)];
 
-/// Fails on an argument of `args` outside [`ALLOWED_ARGS`].
+/// Fails on a model name that cannot go on the command line. It comes from
+/// `brok.yml`, which `brok trust` does not approve it in: a name that starts
+/// with `-` would add an option to the CLI.
+fn check_model(model: &str) -> Result<(), LlmError> {
+    let model = model.trim();
+    if model.starts_with('-') {
+        return Err(fail("`model` must not start with `-`: the agent CLI could read it as an option (fix brok.yml)"));
+    }
+    if model.chars().any(char::is_control) {
+        return Err(fail("`model` must not hold control characters (fix brok.yml)"));
+    }
+    Ok(())
+}
+
+/// Fails on an argument of `args` outside [`ALLOWED_ARGS`], and on a flag
+/// without its value or with one that starts with `-`: not every CLI knows
+/// every flag here, and one that does not reads such a value as a flag.
 pub fn check_args(args: &[String]) -> Result<(), LlmError> {
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
@@ -238,7 +254,9 @@ pub fn check_args(args: &[String]) -> Result<(), LlmError> {
         };
         match ALLOWED_ARGS.iter().find(|(name, _)| *name == flag) {
             Some((_, true)) if !inline => {
-                rest.next();
+                if rest.next().is_none_or(|value| value.starts_with('-')) {
+                    return Err(fail(format!("`args`: `{flag}` needs a value that does not start with `-`")));
+                }
             }
             Some(_) => {}
             None => {
@@ -266,6 +284,7 @@ pub fn stream(
         fail(format!("`{id}` is not a known agent CLI (use claude, codex, gemini or qwen as `command`)"))
     })?;
     check_args(&provider.args)?;
+    check_model(&provider.model)?;
     let cwd = workspace();
     let program = executable(provider)?;
     outside_workspace(&program, &cwd)?;
@@ -516,14 +535,13 @@ mod tests {
                 "--strict-mcp-config",
                 "--permission-mode",
                 "default",
-                "--model",
-                "opus"
+                "--model=opus"
             ]
         );
         assert_eq!(arguments("codex", ""), ["exec", "--skip-git-repo-check", "--sandbox", "read-only", "-"]);
         assert_eq!(
             arguments("codex", "o3"),
-            ["exec", "--skip-git-repo-check", "--sandbox", "read-only", "-m", "o3", "-"]
+            ["exec", "--skip-git-repo-check", "--sandbox", "read-only", "--model=o3", "-"]
         );
         assert_eq!(arguments("gemini", "default"), ["--approval-mode", "default", "--prompt", STDIN_PROMPT]);
     }
@@ -545,8 +563,16 @@ mod tests {
             let error = check_args(&args(&["--verbose", bad])).unwrap_err().to_string();
             assert!(error.contains(bad), "{error}");
         }
-        // A value is never read as a flag of its own, and a flag never as a value.
-        assert!(check_args(&args(&["--max-turns", "--yolo"])).is_ok());
+        // A CLI that does not know a flag reads a dash value as a flag of its own.
+        for bad in [
+            &["--max-turns", "--yolo"][..],
+            &["--fallback-model", "--allowed-tools=run_shell_command"],
+            &["--max-turns", "-y"],
+            &["--verbose", "--max-turns"],
+        ] {
+            let error = check_args(&args(bad)).unwrap_err().to_string();
+            assert!(error.contains("needs a value"), "{bad:?}: {error}");
+        }
         let error = stream(
             &LlmProvider { args: args(&["--yolo"]), ..provider("gemini", Path::new("/bin/sh")) },
             String::new(),
@@ -625,8 +651,24 @@ mod tests {
             assert_eq!(
                 answer,
                 "args: --verbose -p --output-format text --tools  --strict-mcp-config --permission-mode default \
-                 --model sonnet\nhello there"
+                 --model=sonnet\nhello there"
             );
+        }
+
+        #[tokio::test]
+        async fn a_model_that_reads_as_an_option_starts_nothing() {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("started");
+            let cli = script(dir.path(), "qwen", &format!("touch {}", marker.display()));
+            for model in ["--allowed-tools=run_shell_command", " -y", "-", "a\nb", "a\0b"] {
+                let provider = LlmProvider { model: model.into(), ..provider("qwen", &cli) };
+                let error = collect(&provider, "q", QUICK).await.unwrap_err().to_string();
+                assert!(error.contains("`model` must not"), "{model:?}: {error}");
+            }
+            assert!(!marker.exists());
+            for model in ["", "default", "vendor/model-name:free", "Gemini 2.5 Pro", "x[1m]", "a=b"] {
+                assert!(check_model(model).is_ok(), "{model}");
+            }
         }
 
         #[tokio::test]
