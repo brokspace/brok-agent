@@ -18,6 +18,8 @@ mod review;
 mod runs;
 mod sequence;
 mod settings;
+#[cfg(all(test, unix))]
+mod test_script;
 mod tracker;
 mod watch;
 
@@ -174,6 +176,8 @@ async fn run() -> anyhow::Result<()> {
                             let mut request = Event::from_payload(&ask)?;
                             // The answer's agent:ask.* replies carry the run id.
                             request.id = id;
+                            // A shard that starts a run gets its own model.
+                            request.source.clone_from(&event.source);
                             let (client, settings, llm, dirty, classifier) = (client.clone(), Arc::clone(&settings), Arc::clone(&llm), Arc::clone(&dirty), Arc::clone(&classifier));
                             Ok(move |control| async move {
                                 if skills.is_empty() {

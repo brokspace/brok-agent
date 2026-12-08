@@ -604,16 +604,13 @@ mod tests {
 
     #[cfg(unix)]
     mod unix {
-        use std::os::unix::fs::PermissionsExt;
-
         use super::*;
 
         /// A fake CLI: a shell script named like the real one. It lives in a
         /// temp folder, outside the workspace (the test's current folder).
         fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
             let path = dir.join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_script::write(&path, &format!("#!/bin/sh\n{body}\n"));
             path
         }
 

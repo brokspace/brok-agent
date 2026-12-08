@@ -324,11 +324,32 @@ pub struct LlmConfig {
     pub default: String,
     /// Providers keyed by name.
     pub providers: BTreeMap<String, LlmProvider>,
-    /// Provider on this machine that answers when another one is out of quota
-    /// or rate limited. Unset: no switching.
-    pub fallback: Option<String>,
+    /// Providers on this machine that answer, in order, when another one is
+    /// out of quota, unreachable or silent. One name or a list; unset: no
+    /// switching. brok sends the first name here.
+    #[serde(deserialize_with = "one_or_many")]
+    pub fallback: Vec<String>,
+    /// The whole chain, sent by brok when it has more than one name; it takes
+    /// precedence over `fallback`.
+    pub fallback_chain: Vec<String>,
     /// Which provider serves a role (`llm.roles`); unset roles use `default`.
+    /// `shard:<name>` keys name the model of one shard's questions.
     pub roles: BTreeMap<String, String>,
+}
+
+/// `fallback` as one name, a list of names or nothing.
+fn one_or_many<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged, expecting = "a provider name or a list of provider names")]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match Option::<OneOrMany>::deserialize(deserializer)? {
+        None => Vec::new(),
+        Some(OneOrMany::One(name)) => vec![name],
+        Some(OneOrMany::Many(names)) => names,
+    })
 }
 
 /// How a provider is reached.
@@ -417,11 +438,25 @@ impl LlmConfig {
         Ok(config)
     }
 
-    /// The provider that may answer instead of `name`. Only one on this
-    /// machine qualifies, so brok never sends a question somewhere new.
-    pub fn fallback_for(&self, name: &str) -> Option<(&str, &LlmProvider)> {
-        let fallback = self.fallback.as_deref().filter(|&fallback| fallback != name)?;
-        self.providers.get_key_value(fallback).filter(|(_, p)| p.runs_here()).map(|(k, v)| (k.as_str(), v))
+    /// The providers that may answer instead of `name`, in the configured
+    /// order. Only ones on this machine qualify, so brok never sends a question
+    /// somewhere new; `name` itself, unknown and repeated names are skipped.
+    pub fn fallbacks_for(&self, name: &str) -> Vec<(&str, &LlmProvider)> {
+        let chain = if self.fallback_chain.is_empty() { &self.fallback } else { &self.fallback_chain };
+        chain
+            .iter()
+            .enumerate()
+            .filter(|&(position, fallback)| fallback != name && !chain[..position].contains(fallback))
+            .filter_map(|(_, fallback)| self.providers.get_key_value(fallback))
+            .filter(|(_, provider)| provider.runs_here())
+            .map(|(name, provider)| (name.as_str(), provider))
+            .collect()
+    }
+
+    /// The provider `llm.roles` names for the questions of the shard `name`
+    /// (`shard:<name>`).
+    pub fn shard_provider(&self, name: &str) -> Option<&str> {
+        self.roles.get(&format!("shard:{name}")).map(String::as_str)
     }
 
     /// Picks `requested`, else the default provider, else the only one.
@@ -520,8 +555,8 @@ mod tests {
                 &serde_json::json!({ "fallback": "other", "providers": { "other": provider(here) } }),
             )
             .unwrap();
-            assert_eq!(llm.fallback_for("hosted").map(|(name, _)| name), Some("other"), "{here}");
-            assert!(llm.fallback_for("other").is_none(), "never itself");
+            assert_eq!(names(&llm, "hosted"), ["other"], "{here}");
+            assert!(names(&llm, "other").is_empty(), "never itself");
         }
         for elsewhere in [
             "https://api.example.com/v1",
@@ -535,12 +570,41 @@ mod tests {
                 &serde_json::json!({ "fallback": "other", "providers": { "other": provider(elsewhere) } }),
             )
             .unwrap();
-            assert!(llm.fallback_for("hosted").is_none(), "{elsewhere}");
+            assert!(names(&llm, "hosted").is_empty(), "{elsewhere}");
         }
         let unset =
             LlmConfig::from_value(&serde_json::json!({ "providers": { "other": provider("http://localhost/v1") } }))
                 .unwrap();
-        assert!(unset.fallback_for("hosted").is_none());
+        assert!(names(&unset, "hosted").is_empty());
+    }
+
+    fn names<'a>(llm: &'a LlmConfig, asked: &str) -> Vec<&'a str> {
+        llm.fallbacks_for(asked).into_iter().map(|(name, _)| name).collect()
+    }
+
+    #[test]
+    fn the_fallback_chain_keeps_its_order_and_only_local_providers() {
+        let provider = |url: &str| json!({ "base_url": url, "model": "m" });
+        let providers = json!({
+            "hosted": provider("https://api.example.com/v1"),
+            "a": provider("http://localhost:1/v1"),
+            "b": provider("http://127.0.0.1:2/v1"),
+            "cli": { "kind": "cli", "command": "claude" },
+        });
+        let parse = |mut llm: Value| {
+            llm["providers"] = providers.clone();
+            LlmConfig::from_value(&llm).unwrap()
+        };
+        // As brok sends it: the first name, and the whole chain.
+        let llm = parse(json!({ "fallback": "b", "fallback_chain": ["b", "hosted", "cli", "gone", "a", "b"] }));
+        assert_eq!(names(&llm, "hosted"), ["b", "a"]);
+        assert_eq!(names(&llm, "b"), ["a"], "the one asked is skipped");
+        // A list, as written in brok.yml, and one name.
+        assert_eq!(names(&parse(json!({ "fallback": ["a", "b"] })), "hosted"), ["a", "b"]);
+        assert_eq!(names(&parse(json!({ "fallback": "a" })), "hosted"), ["a"]);
+        assert!(names(&parse(json!({ "fallback": null })), "hosted").is_empty());
+        let error = LlmConfig::from_value(&json!({ "fallback": 3 })).unwrap_err().to_string();
+        assert!(error.contains("a provider name or a list"), "{error}");
     }
 
     #[test]

@@ -42,9 +42,48 @@ pub enum LlmError {
     /// An agent CLI could not be run or failed; the message says what to do.
     #[error("{0}")]
     Cli(String),
+    /// The server sent nothing in the time it was given.
+    #[error("no response within {} s", .0.as_secs_f32())]
+    TimedOut(Duration),
+}
+
+/// Why another model may be asked instead (`llm.fallback`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trigger {
+    /// Out of quota or rate limited.
+    Quota,
+    /// The connection fails, or a gateway cannot reach the model (502, 503).
+    Unreachable,
+    /// Nothing came in time (also HTTP 408 and 504).
+    Timeout,
+}
+
+impl Trigger {
+    /// What to say about the provider: "`name` {this}".
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Quota => "is out of quota or rate limited",
+            Self::Unreachable => "cannot be reached",
+            Self::Timeout => "timed out",
+        }
+    }
 }
 
 impl LlmError {
+    /// Why this failure, before the answer starts, lets the next model be
+    /// asked; `None` for one to report as it is.
+    pub fn trigger(&self) -> Option<Trigger> {
+        match self {
+            _ if self.out_of_quota() => Some(Trigger::Quota),
+            Self::TimedOut(_) | Self::Status { status: 408 | 504, .. } => Some(Trigger::Timeout),
+            Self::Status { status: 502 | 503, .. } => Some(Trigger::Unreachable),
+            // A request that could not even be built is a configuration mistake.
+            Self::Http(e) if e.is_timeout() => Some(Trigger::Timeout),
+            Self::Http(e) if !e.is_builder() => Some(Trigger::Unreachable),
+            _ => None,
+        }
+    }
+
     /// Whether the provider will not answer because of a quota or rate limit,
     /// so that another model may.
     pub fn out_of_quota(&self) -> bool {
@@ -84,6 +123,10 @@ pub fn explain(error: &LlmError, name: &str, provider: &LlmProvider) -> String {
         LlmError::Http(e) if e.is_connect() || e.is_timeout() => {
             format!("cannot reach the model `{name}` at {url}. Start its server, or {choose}")
         }
+        LlmError::TimedOut(waited) => format!(
+            "the model `{name}` at {url} sent nothing for {} s. Check its server, or {choose}",
+            waited.as_secs_f32()
+        ),
         LlmError::Status { status: status @ (401 | 403), .. } => {
             let key = provider.api_key_env.as_deref().map_or_else(
                 || "set `api_key_env` for it in brok.yml".to_owned(),
@@ -317,11 +360,32 @@ impl LlmClient {
         &self,
         messages: &[Message],
     ) -> Result<std::pin::Pin<Box<dyn Stream<Item = Result<String, LlmError>> + Send + 'static>>, LlmError> {
+        self.stream_within(messages, None).await
+    }
+
+    /// [`Self::stream`], failing with [`LlmError::TimedOut`] when the server
+    /// sends nothing for `limit`. Any bytes count (keep-alives, reasoning), so a
+    /// model that is working is not abandoned. An agent CLI keeps its own limits.
+    pub async fn stream_within(
+        &self,
+        messages: &[Message],
+        limit: Option<Duration>,
+    ) -> Result<std::pin::Pin<Box<dyn Stream<Item = Result<String, LlmError>> + Send + 'static>>, LlmError> {
         if let Some(provider) = &self.cli {
             // A CLI reports no token usage: the meter stays empty.
             return Ok(Box::pin(crate::cli::stream(provider, crate::cli::render(messages), crate::cli::LIMITS)?));
         }
-        let body = Box::pin(self.send(messages, true).await?.bytes_stream());
+        let responds = async {
+            // Fused: a body that ended while waiting is not polled again.
+            let mut body = Box::pin(self.send(messages, true).await?.bytes_stream().fuse());
+            let head = body.next().await;
+            Ok::<_, LlmError>((head, body))
+        };
+        let (head, body) = match limit {
+            Some(limit) => tokio::time::timeout(limit, responds).await.map_err(|_| LlmError::TimedOut(limit))??,
+            None => responds.await?,
+        };
+        let body = Box::pin(stream::iter(head).chain(body));
         let state = (body, SseParser::default(), VecDeque::<String>::new(), false);
         let meter = self.meter.clone();
         Ok(Box::pin(stream::unfold(state, move |(mut body, mut parser, mut queue, mut done)| {
@@ -794,11 +858,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_cli_provider_answers_through_the_same_client() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let cli = dir.path().join("claude");
-        std::fs::write(&cli, "#!/bin/sh\nprintf 'got: '; cat\n").unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script::write(&cli, "#!/bin/sh\nprintf 'got: '; cat\n");
         let provider: LlmProvider = serde_json::from_value(serde_json::json!({
             "kind": "cli", "command": "claude", "path": cli.to_string_lossy(), "model": "default"
         }))
@@ -809,7 +871,7 @@ mod tests {
         assert_eq!(answer, "got: hi");
         assert_eq!(client.meter().total(), None, "a CLI reports no usage");
 
-        std::fs::write(&cli, "#!/bin/sh\necho 'please log in' >&2\nexit 2\n").unwrap();
+        crate::test_script::write(&cli, "#!/bin/sh\necho 'please log in' >&2\nexit 2\n");
         let error = client.complete(&[Message::user("hi")]).await.unwrap_err();
         let message = explain(&error, "claude", &provider);
         assert!(message.contains("the agent CLI of `claude` failed") && message.contains("Run `claude`"), "{message}");

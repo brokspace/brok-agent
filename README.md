@@ -109,21 +109,27 @@ event only makes the agent run its usual scan.
 
 ### When a hosted model runs out
 
-`llm.fallback` names a provider **on this machine** that answers when another one refuses because of a quota
-or rate limit. It is off unless set, and needs brok 0.17 or newer.
+`llm.fallback` names a provider **on this machine**, or an ordered list of them, that answers when the one
+asked cannot. It is off unless set, and needs brok 0.17 or newer (a list needs a brok that accepts it,
+[brok#419](https://github.com/brokspace/brok/issues/419)).
 
 ```yaml
 llm:
   default: anthropic
-  fallback: ollama
+  fallback: ollama          # or [lmstudio, ollama], tried in that order
   providers:
     ollama: { base_url: http://localhost:11434/v1, model: qwen2.5-coder:7b, max_input_tokens: 6000 }
     anthropic: { base_url: https://api.anthropic.com/v1, model: claude-sonnet-5-5, api_key_env: ANTHROPIC_API_KEY }
 ```
 
-- Only HTTP 429 and 402, and the matching "out of credit" or "rate limit" messages, switch, and only before
-  the answer starts. Any other failure is reported as before.
-- The fallback must be on a loopback address: a question is never sent to another hosted provider.
+- The next one is asked, only before the answer starts, when a model is **out of quota or rate limited** (HTTP
+  429 or 402, or an "out of credit" or "rate limit" message), **unreachable** (the connection fails or closes
+  without a response, HTTP 502 or 503) or **times out** (nothing from the server for 120 s, HTTP 408 or 504).
+  Any other failure is reported and ends the question.
+- The last model has no 120 s limit, so without fallbacks nothing changes. Anything the server sends
+  (keep-alives, reasoning) counts, so a model that is working is not abandoned.
+- Every fallback must be on a loopback address: a question is never sent to another hosted provider.
+- Review and panel workflows ask the provider of each step only.
 - The prompt is rebuilt for the local model: `providers.<name>.max_input_tokens`, or 6000 estimated tokens.
 - `AskDone` names the provider and model that answered.
 
@@ -166,9 +172,31 @@ llm:
   such as `review` and the classifier.
 - A CLI reports no token usage, is never "on this machine" (`local_only_roles`, `llm.fallback`), and a failure is
   never handed to the fallback.
-- brok only hands the agent providers you approved (`brok trust`, which names the program, `path` and `args`), and a level never grants permissions. A per-shard
-  provider (`llm.roles` `shard:<name>`, [#122](https://github.com/brokspace/brok-agent/issues/122)) may name a CLI.
-  The manifest's `permissions.process` lists the four CLIs.
+- brok only hands the agent providers you approved (`brok trust`, which names the program, `path` and `args`), and a level never grants permissions. A [shard's own
+  model](#a-model-per-shard) may be a CLI. The manifest's `permissions.process` lists the four CLIs.
+
+### A model per shard
+
+`llm.roles` can name the model that answers one shard's questions, as `shard:<name>`
+([#122](https://github.com/brokspace/brok-agent/issues/122)). It needs a brok that accepts these keys:
+
+```sh
+brok config set llm.roles.shard:acme-triage ollama
+brok config unset llm.roles.shard:acme-triage      # back to llm.default
+brok shard info acme-triage                        # shows the model it gets
+brok restart
+```
+
+- It applies to the `agent:ask` requests of that shard, and to the named runs it starts. The bus names the
+  sender, so a shard cannot pass for another. Your own questions (`brok ask`, the editor) are not affected.
+- A request that names a provider keeps it. A shard without an entry is answered as before (`llm.default`,
+  or the routing of orchestration).
+- It counts as a named provider: it goes before orchestration rules and the classifier, `local_only_roles`
+  does not change it, and in a `review` or `panel` workflow it serves the first step while the other roles
+  keep their own models, which then see the question and the context too.
+- A model the agent was not given (it waits for `brok trust`) fails the question: no other model is asked
+  instead. The local `llm.fallback` chain still applies once that model is asked.
+- It only picks a model: the agent runs no tool of the shard and grants it nothing.
 
 ### Token budget
 
@@ -214,8 +242,7 @@ Payload types are defined in [`brok-sdk`](https://github.com/brokspace/brok-sdk)
 request with `context_chunks: 0`, no Quick Skill and no history, and asks for the `single` workflow when
 orchestration is on, so only the chosen provider receives the diff. brok never calls a model itself. What is
 sent where is in [Model review](https://github.com/brokspace/brok/blob/staging/docs/pr-intelligence/report.md#model-review).
-A per-shard provider (`llm.roles` with `shard:<name>`) is planned in
-[#122](https://github.com/brokspace/brok-agent/issues/122).
+The sender decides which model answers when `llm.roles` has [a model per shard](#a-model-per-shard).
 
 Four `agent:ask` questions are answered at once and 28 more wait their turn. Beyond that the requester gets
 `agent:ask.error` saying the agent is busy, so a burst cannot start unbounded searches and model calls.
