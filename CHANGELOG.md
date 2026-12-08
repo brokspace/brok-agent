@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.11.2] - 2026-12-08
+
+### Security
+
+- The pre-indexation review read a changed file through symbolic links, so a repository could commit a link to a file of yours (a key in your home folder, for example), or turn a folder into one, and the review sent that file to the model. The review now follows no link below the workspace root, and the change tracker no longer watches what a link points to (GHSA-35jm-f3vx-v38w).
+
+**After upgrading:** update brok too, whose indexer followed the same links (GHSA-5hxf-mhjh-p73p). If `shards.brok-agent.settings.review.enabled` was `true` in a repository you did not write, look for links in it (`git ls-files -s | grep '^120000'`, in its history too) and treat what they point to as sent to the model provider.
+
 ## [0.11.1] - 2026-12-08
 
 ### Security
