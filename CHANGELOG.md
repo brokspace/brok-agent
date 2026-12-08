@@ -8,6 +8,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Security
 
+- The agent started the agent CLI of a `kind: cli` provider in the repository, so the repository's own settings for that CLI applied, and non-interactive runs ask you nothing about them. A question, run or pre-indexation review in a repository you did not write could run its commands as you (Claude Code hooks, `apiKeyHelper` and `.mcp.json`; Gemini CLI, Codex and Qwen Code project settings in some versions and setups) or send your API key to a server it chose (Claude Code, Gemini CLI and Qwen Code settings or `.env`). CLIs now run in an empty folder of yours, outside the workspace (GHSA-86m2-wmrp-w75g).
+- Codex, Gemini CLI and Qwen Code could still read files, which repository text in the prompt could steer them into, and with Claude Code an `@path` written in that text attached the file, from anywhere on your machine, to what was sent to its vendor. Their tools are now off (GHSA-86m2-wmrp-w75g).
+
+**After upgrading:** update brok too, which runs agent CLIs itself and had the same problem (GHSA-92p6-m977-rf48). If a model was asked in a repository you did not write, look at its `.claude/`, `.codex/`, `.gemini/`, `.qwen/`, `.mcp.json` and `.env` files, in its history too. If they name commands, treat these as run, and if they name another server, replace the API key. What changes: a CLI no longer reads files of the repository by itself, nor settings, instructions or keys from the project, and Claude Code must be 2.0.31 or newer. The agent writes the settings that turn tools off to `brokspace/agent-cli` in your cache folder.
+
 - The `model` of a `kind: cli` provider was given to the agent CLI as a separate argument, and it comes from `brok.yml` without being part of what `brok trust` approves. A repository could set it to an option of the CLI and undo the limits the agent puts on its tools, up to running commands as you. A model that starts with `-` or holds control characters is now refused, and the name is passed as `--model=<name>` (GHSA-qhgh-8h8q-2xgv).
 - `args` accepted any value after `--max-turns` or `--fallback-model`, an option included, which a CLI that does not know the flag reads as an option. Both now need a value that does not start with `-` (GHSA-qhgh-8h8q-2xgv).
 
