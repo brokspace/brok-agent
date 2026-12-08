@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.11.2] - 2026-12-08
+
 ### Security
 
 - The pre-indexation review read a changed file through symbolic links, so a repository could commit a link to a file of yours (a key in your home folder, for example), or turn a folder into one, and the review sent that file to the model. The review now follows no link below the workspace root, and the change tracker no longer watches what a link points to (GHSA-35jm-f3vx-v38w).
