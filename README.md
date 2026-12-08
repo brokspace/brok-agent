@@ -13,7 +13,7 @@ The default system shard of [Brokspace](https://github.com/brokspace/brok). `bro
 |---|---|
 | **Change tracking** | In every repository of the workspace (the root repository, its submodules and independent repositories cloned inside it), notices changes through file system events (polling is the fallback, see `watch`), fingerprints dirty files and follows `HEAD`: after a commit, pull, checkout or rebase, the files that differ between the old and new commit are reported too. Only what changed is published as `file:changed`, so the core indexer stays fresh. |
 | **Pre-indexation review** | Optionally sends changed files matching glob filters (e.g. `src/api/**`, never `**/*.md`) to an LLM before publishing `file:changed`, and reports a `review:result` with a `pass` / `warn` / `fail` verdict. |
-| **Answers (RAG)** | Handles `brok ask`: hybrid search over the local index, context assembly within a budget, secret redaction, then streams the answer from any OpenAI-compatible API. |
+| **Answers (RAG)** | Handles `brok ask`: hybrid search over the local index and a [Context Pack](#context-packs) of the question, context assembly within a budget, secret redaction, then streams the answer from any OpenAI-compatible API. |
 
 ## Multi-repo workspaces
 
@@ -89,6 +89,7 @@ shards:
 | `context.deduplicate` | `true` | Drop chunks overlapping a better ranked one (same file and lines, or same text). |
 | `context.adaptive_retrieval` | `true` | With a token budget, fetch twice the chunks and keep the best that fit. |
 | `context.prefer_modified` | `true` | With adaptive retrieval, rank chunks of the files you are changing (uncommitted) and their tests a little higher. A boost, not a jump: a clearly better hit elsewhere still wins. |
+| `context.pack` | `true` | Add a [Context Pack](#context-packs) of the question to the context, when brok offers it. |
 | `system_prompt` | built in | Replaces the default system prompt. |
 | `review.enabled` | `false` | Turns the pre-indexation review on. |
 | `review.include` / `review.exclude` | `["src/api/**"]` / `["**/*.md"]` | Globs relative to the workspace root (`*` does not cross `/`). |
@@ -231,6 +232,32 @@ shards:
         max_history_tokens: 1200
 ```
 
+## Context Packs
+
+With a brok that offers them over the bus, a question that uses workspace context also gets its
+[Context Pack](https://github.com/brokspace/brok/blob/main/docs/memory.md#context-packs): the decisions,
+constraints, risks, conventions, code and recent commits that bear on it, as `brok pack` builds them. brok builds
+it from local files and git; no model is called for it.
+
+- It is asked for over `index:pack` while the search runs, and goes into the prompt as brok wrote it, with each
+  item's marks (`repository`, `suggestion`, `needs-review`, `stale`, `superseded`, `index out of date`), so what
+  may no longer hold is never shown as current. It may take up to half of the context budget (about 6000 tokens at
+  most); the search results get the rest, without the ones the pack already has. Secrets are redacted as always.
+- The sources of the answer include the pack's items that are files: code with its lines, memories and ADR files
+  with their name (`shared:auth-tokens`, `adr:0001-bus`). Commits have no file, so they are cited in the text only.
+- **Without a pack the question is answered exactly as before**: with an older brok, no index, an empty pack, no
+  room in the budget (a context budget under about 4,400 characters or 1,350 tokens), a failure, or
+  `context.pack: false`. A pack that does not fit the budget of a fallback or workflow model is left out of that
+  prompt. With workspace context turned off (`context_chunks: 0`) no pack is asked for.
+- What happened is said in the log (`brok logs`), in the `pack` step of a [named run](#named-runs), and in
+  `AskDone.pack` (`used`, `items`, `omitted`, `cut_to_fit`, `reason`), which brok shows after the answer and in
+  `brok ask --json`.
+- The manifest lists `index:pack` in `publishes_to`. A pack carries what search can already find, memories
+  included, under the same rules (an isolated workspace gives no global memories), plus commit subjects of the
+  files involved.
+- A [question to an agent CLI](https://github.com/brokspace/brok/blob/main/docs/local-llm.md#agent-clis-as-models)
+  that brok answers itself (`brok ask` with a `kind: cli` provider) does not use packs yet.
+
 ## Events
 
 | Direction | Topic | Payload |
@@ -239,8 +266,9 @@ shards:
 | publishes | `review:result` | `ReviewResult { path, verdict, summary }` |
 | subscribes | `agent:ask` | `AskRequest { prompt, provider?, context_chunks? }` |
 | replies | `agent:ask.chunk` | `AskChunk { text }`, streamed |
-| replies | `agent:ask.done` / `agent:ask.error` | `AskDone { provider, model, sources }` / `AskFailed { message }` |
+| replies | `agent:ask.done` / `agent:ask.error` | `AskDone { provider, model, sources, pack? }` / `AskFailed { message }` |
 | requests | `index:search` | `SearchRequest` → `SearchResults`, answered by the core |
+| requests | `index:pack` | `PackRequest` → `PackReply` ([Context Packs](#context-packs)), answered by the core |
 
 Payload types are defined in [`brok-sdk`](https://github.com/brokspace/brok-sdk).
 
@@ -288,7 +316,7 @@ shards:
 
 `state` is `queued`, `running`, `paused`, `done`, `failed` or `stopped`; `ended_at_ms` and `error` appear
 when they apply. `event` is `queued`, `started`, `paused`, `resumed`, `finished`, `failed` or `stopped`.
-Steps (`search`, then `model`) use the shape of [brok#152](https://github.com/brokspace/brok/issues/152).
+Steps (`search`, `pack` when workspace context is used, then `model`) use the shape of [brok#152](https://github.com/brokspace/brok/issues/152).
 These field names are stable: new fields may be added, none are renamed or removed without a major version.
 
 A pause takes effect before the next step: the current one finishes first, then the run gives its
@@ -298,7 +326,8 @@ Stopping cancels the run at once and frees its place; the step it was on ends `f
 is published, and its answer stream ends with `agent:ask.error` `"stopped"`. Events are published in
 the order the changes happened.
 
-A step's `label` is an English fallback; clients show their own text by step `id` (`search`, `model`).
+A step's `label` is an English fallback; clients show their own text by step `id` (`search`, `pack`, `model`).
+The label of `pack` says whether a Context Pack was found, with counts or the reason there is none.
 A failed run's `error` has credentials removed, since every subscriber sees it.
 
 #### Quick Skill sequences

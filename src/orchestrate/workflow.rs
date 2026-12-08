@@ -11,7 +11,7 @@
 use std::time::Duration;
 
 use brok_sdk::payload::RunStep;
-use brok_sdk::prelude::{AskRequest, SearchHit, SourceRef};
+use brok_sdk::prelude::{AskRequest, ContextPack, SearchHit, SourceRef};
 use futures_util::future::join_all;
 
 use super::routing::{Explicit, Role, Task, route};
@@ -25,6 +25,8 @@ pub struct Run<'a> {
     pub settings: &'a AgentSettings,
     pub ask: &'a AskRequest,
     pub hits: &'a [SearchHit],
+    /// The Context Pack of the question, which each step gets when it fits.
+    pub pack: Option<&'a ContextPack>,
     /// The system prompt of the answer (with the skill, if any).
     pub system: &'a str,
     /// Which workflow to run.
@@ -108,8 +110,8 @@ async fn review(run: &Run<'_>) -> anyhow::Result<Opened> {
     let (drafter, reviewer) = (target(run, Role::Primary)?, target(run, Role::Reviewer)?);
     let wait = timeout(run);
 
-    let prepared = prepare(&drafter, run.system, run.ask, run.hits)?;
-    let sources = prepared.sources.clone();
+    let prepared = prepare(&drafter, run.system, run.ask, run.hits, run.pack)?;
+    let (sources, packed) = (prepared.sources.clone(), prepared.packed);
     let drafted_usage = prepared.client.meter();
     let draft = collect(&drafter, prepared, wait).await?;
     tracing::info!(provider = drafter.name, "draft written");
@@ -118,7 +120,7 @@ async fn review(run: &Run<'_>) -> anyhow::Result<Opened> {
         format!("## Question\n{}\n\n## Draft answer to check\n{}", shortened(&run.ask.prompt), shortened(&draft));
     let step = follow_up(prompt);
     let drafted = record(Role::Primary, &drafter, true);
-    match start(prepare(&reviewer, REVIEW_SYSTEM, &step, run.hits)?).await {
+    match start(prepare(&reviewer, REVIEW_SYSTEM, &step, run.hits, run.pack)?).await {
         Ok(mut opened) => {
             opened.steps = vec![drafted, record(Role::Reviewer, &reviewer, true)];
             opened.usage.absorb(&drafted_usage);
@@ -131,7 +133,8 @@ async fn review(run: &Run<'_>) -> anyhow::Result<Opened> {
                 "the review failed: {}",
                 explain(&e, reviewer.name, reviewer.provider)
             );
-            let mut opened = unreviewed(&drafter, draft, sources, &explain(&e, reviewer.name, reviewer.provider));
+            let mut opened =
+                unreviewed(&drafter, draft, (sources, packed), &explain(&e, reviewer.name, reviewer.provider));
             opened.steps = vec![drafted, record(Role::Reviewer, &reviewer, false)];
             opened.usage = drafted_usage;
             Ok(opened)
@@ -140,12 +143,13 @@ async fn review(run: &Run<'_>) -> anyhow::Result<Opened> {
 }
 
 /// The draft as the answer, with a note that the review did not happen.
-fn unreviewed(drafter: &Target<'_>, draft: String, sources: Vec<SourceRef>, why: &str) -> Opened {
+fn unreviewed(drafter: &Target<'_>, draft: String, (sources, packed): (Vec<SourceRef>, bool), why: &str) -> Opened {
     let note = format!("_The review step failed ({why}); this answer was not reviewed._\n\n");
     Opened {
         provider: drafter.name.to_owned(),
         model: drafter.provider.model.clone(),
         sources,
+        packed,
         first: Some(Ok(format!("{note}{draft}"))),
         rest: Box::pin(futures_util::stream::empty()),
         steps: Vec::new(),
@@ -177,7 +181,7 @@ async fn panel(run: &Run<'_>) -> anyhow::Result<Opened> {
     let asked = members.iter().map(|(_, member)| {
         let usage = usage.clone();
         async move {
-            let prepared = prepare(member, run.system, run.ask, run.hits)?;
+            let prepared = prepare(member, run.system, run.ask, run.hits, run.pack)?;
             let meter = prepared.client.meter();
             let answer = collect(member, prepared, wait).await;
             usage.absorb(&meter);
@@ -201,7 +205,7 @@ async fn panel(run: &Run<'_>) -> anyhow::Result<Opened> {
         prompt.push_str(&format!("\n## Answer {}\n{}\n", i + 1, shortened(answer)));
     }
     let step = follow_up(prompt);
-    let mut opened = start(prepare(&synthesizer, SYNTHESIS_SYSTEM, &step, run.hits)?)
+    let mut opened = start(prepare(&synthesizer, SYNTHESIS_SYSTEM, &step, run.hits, run.pack)?)
         .await
         .map_err(|e| anyhow::anyhow!(explain(&e, synthesizer.name, synthesizer.provider)))?;
     steps.push(record(Role::Synthesizer, &synthesizer, true));
@@ -266,7 +270,15 @@ mod tests {
             history: Vec::new(),
             workflow: None,
         };
-        let run = Run { llm, settings, ask: &ask, hits: &[], system: "sys", workflow: settings.orchestration.workflow };
+        let run = Run {
+            llm,
+            settings,
+            ask: &ask,
+            hits: &[],
+            pack: None,
+            system: "sys",
+            workflow: settings.orchestration.workflow,
+        };
         let mut opened = super::run(&run).await?;
         let mut text = String::new();
         let mut delta = opened.first.take();
@@ -280,7 +292,15 @@ mod tests {
     /// What the run reports of its steps: role, provider, whether it answered.
     async fn steps(llm: &LlmConfig, settings: &AgentSettings) -> Vec<String> {
         let ask = follow_up("q".into());
-        let run = Run { llm, settings, ask: &ask, hits: &[], system: "sys", workflow: settings.orchestration.workflow };
+        let run = Run {
+            llm,
+            settings,
+            ask: &ask,
+            hits: &[],
+            pack: None,
+            system: "sys",
+            workflow: settings.orchestration.workflow,
+        };
         let opened = super::run(&run).await.unwrap();
         opened.steps.into_iter().map(|s| format!("{}:{}:{}", s.role, s.provider, s.ok)).collect()
     }
@@ -303,8 +323,15 @@ data: {"choices":[],"usage":{"prompt_tokens":200,"completion_tokens":20}}"#;
             setup(&[("draft", draft), ("check", streamed(last))], &[("primary", "draft"), ("reviewer", "check")]).await;
         let settings = settings(Workflow::Review);
         let ask = follow_up("q".into());
-        let run =
-            Run { llm: &llm, settings: &settings, ask: &ask, hits: &[], system: "sys", workflow: Workflow::Review };
+        let run = Run {
+            llm: &llm,
+            settings: &settings,
+            ask: &ask,
+            hits: &[],
+            pack: None,
+            system: "sys",
+            workflow: Workflow::Review,
+        };
         let mut opened = super::run(&run).await.unwrap();
         assert_eq!(opened.usage.total(), Some(TokenUsage { input_tokens: 100, output_tokens: 10 }), "the draft so far");
         let mut delta = opened.first.take();
