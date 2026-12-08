@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-08
+
 ### Security
 
 - The agent started the agent CLI of a `kind: cli` provider in the repository, so the repository's own settings for that CLI applied, and non-interactive runs ask you nothing about them. A question, run or pre-indexation review in a repository you did not write could run its commands as you (Claude Code hooks, `apiKeyHelper` and `.mcp.json`; Gemini CLI, Codex and Qwen Code project settings in some versions and setups) or send your API key to a server it chose (Claude Code, Gemini CLI and Qwen Code settings or `.env`). CLIs now run in an empty folder of yours, outside the workspace (GHSA-86m2-wmrp-w75g).
