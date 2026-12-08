@@ -2,8 +2,8 @@
 //! providers: `kind: cli` in the `llm` section of `brok.yml`
 //! ([brok#441](https://github.com/brokspace/brok/issues/441)).
 //!
-//! The agent runs the CLI as a subprocess in the workspace root, writes the
-//! prompt to its stdin and streams what it prints to stdout as the answer.
+//! The agent runs the CLI as a subprocess, writes the prompt to its stdin and
+//! streams what it prints to stdout as the answer.
 //! The CLI handles its own login: the agent never opens its credential or
 //! configuration files, and only names the command that starts the CLI's
 //! login flow when it fails. brok hands over only providers the user approved
@@ -12,13 +12,18 @@
 //! and the prompt goes through [`crate::guardrails::redact_secrets`].
 //!
 //! A CLI is a whole agent with tools of its own, which brok's permissions do
-//! not cover. The agent turns them off, or limits them to reading, with each
-//! CLI's own flags ([`arguments`]), and refuses `args` that could turn them
-//! back on ([`check_args`]).
+//! not cover, and it takes settings from the folder it starts in: hooks and
+//! MCP servers that run commands, variables that move its API key to another
+//! server. So the agent never starts one in the repository, but in an empty
+//! folder of the user's ([`run_folder`]), with its tools off ([`arguments`],
+//! [`prepare`]), and refuses `args` that could turn them back on
+//! ([`check_args`]).
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures_util::Stream;
@@ -80,13 +85,95 @@ const MAX_ANSWER: usize = 4 << 20;
 
 static WORKSPACE: OnceLock<PathBuf> = OnceLock::new();
 
-/// Sets the folder CLIs run in: the workspace root. Called once at startup.
+/// Settings of Gemini CLI and Qwen Code in the folder they run in: no built-in
+/// tools and no MCP servers.
+const NO_TOOLS: &str = r#"{"tools":{"core":["none"]},"mcp":{"allowed":["none"]}}"#;
+
+/// Claude Code settings that also keep an `@path` inside the prompt from
+/// attaching that file.
+const NO_FILE_READS: &str = r#"{"permissions":{"deny":["Read","Read(//**)"]}}"#;
+
+/// The file [`NO_FILE_READS`] is written to.
+const CLAUDE_SETTINGS: &str = "claude-settings.json";
+
+/// Variables that would lead a CLI back to the repository (git sets the
+/// `GIT_` ones for its hooks).
+const REPOSITORY_VARIABLES: [&str; 7] =
+    ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "OLDPWD", "INIT_CWD", "CLAUDE_PROJECT_DIR"];
+
+/// Sets the workspace root, which no CLI runs in. Called once at startup.
 pub fn set_workspace(root: PathBuf) {
     let _ = WORKSPACE.set(root);
 }
 
 fn workspace() -> PathBuf {
     WORKSPACE.get().cloned().or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// The folder CLIs run in, the one brok uses too: `brokspace/agent-cli` in the
+/// user's cache folder. Not the system's temporary folder, where other users
+/// of the machine can put files that a CLI finds by looking in the folders
+/// above its own.
+fn cache_folder(variable: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let absolute = |name| variable(name).map(PathBuf::from).filter(|path| path.is_absolute());
+    let cache = if cfg!(windows) {
+        absolute("LOCALAPPDATA")
+    } else if cfg!(target_os = "macos") {
+        absolute("HOME").map(|home| home.join("Library/Caches"))
+    } else {
+        absolute("XDG_CACHE_HOME").or_else(|| absolute("HOME").map(|home| home.join(".cache")))
+    };
+    cache.map(|cache| cache.join("brokspace").join("agent-cli"))
+}
+
+#[cfg(not(test))]
+fn run_folder() -> Option<PathBuf> {
+    cache_folder(|name| std::env::var_os(name))
+}
+
+/// Tests leave the user's cache folder alone.
+#[cfg(test)]
+fn run_folder() -> Option<PathBuf> {
+    static FOLDER: std::sync::LazyLock<tempfile::TempDir> = std::sync::LazyLock::new(|| tempfile::tempdir().unwrap());
+    Some(FOLDER.path().to_path_buf())
+}
+
+/// Makes `folder` ready for a CLI to run in. Fails when it lies in the
+/// workspace at `root`, as it does when the cache folder was moved there
+/// (`XDG_CACHE_HOME`): the repository would supply the CLI's settings again.
+/// A workspace that is the home directory holds only the user's own.
+fn prepare(folder: &Path, root: &Path) -> Result<(), LlmError> {
+    let cannot = |e: std::io::Error| fail(format!("cannot prepare {}: {e}", folder.display()));
+    std::fs::create_dir_all(folder).map_err(cannot)?;
+    let holds_home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .is_some_and(|home| canonical(Path::new(&home)).starts_with(canonical(root)));
+    if canonical(folder).starts_with(canonical(root)) && !holds_home {
+        return Err(fail(format!(
+            "{} is inside the workspace: agent CLIs run in your cache folder, which must be outside it \
+             (check XDG_CACHE_HOME)",
+            folder.display()
+        )));
+    }
+    for (file, content) in [
+        (folder.join(".gemini").join("settings.json"), NO_TOOLS),
+        (folder.join(".qwen").join("settings.json"), NO_TOOLS),
+        (folder.join(CLAUDE_SETTINGS), NO_FILE_READS),
+    ] {
+        if std::fs::read(&file).ok().as_deref() != Some(content.as_bytes()) {
+            write_settings(&file, content).map_err(cannot)?;
+        }
+    }
+    Ok(())
+}
+
+/// Replaces `file` in one step: several questions may prepare it at once.
+fn write_settings(file: &Path, content: &str) -> std::io::Result<()> {
+    static WRITES: AtomicUsize = AtomicUsize::new(0);
+    let parent = file.parent().unwrap_or(file);
+    std::fs::create_dir_all(parent)?;
+    let temporary = parent.join(format!(".{}.{}.tmp", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
+    std::fs::write(&temporary, content)?;
+    std::fs::rename(&temporary, file)
 }
 
 /// Errors of a CLI provider, shown as they are.
@@ -100,35 +187,61 @@ fn fail(message: impl Into<String>) -> LlmError {
 const STDIN_PROMPT: &str = "Answer the request above.";
 
 /// The arguments that make each CLI answer one prompt read from stdin and
-/// print the answer as plain text, with its tools off or read-only. An empty
-/// `model` (or `default`) keeps the CLI's own default.
+/// print the answer as plain text, with its tools off. An empty `model` (or
+/// `default`) keeps the CLI's own default.
 ///
-/// - Claude Code: no tools at all (`--tools ""`) and no MCP servers.
-/// - Codex: its read-only sandbox (no commands that write, no network).
-/// - Gemini CLI, Qwen Code: the `default` approval mode, in which a
-///   non-interactive run has no tool that edits files or runs commands.
-///
-/// Codex, Gemini CLI and Qwen Code can still read files in the workspace.
+/// - Claude Code: no tools, no MCP servers, and only the user's settings.
+/// - Codex: no shell, image or web tools, and its read-only sandbox, which
+///   never asks to leave it.
+/// - Gemini CLI, Qwen Code: the `default` approval mode and no extensions
+///   (the settings of the folder they run in turn the tools off).
 pub fn arguments(id: &str, model: &str) -> Vec<String> {
     let model = Some(model.trim()).filter(|m| !m.is_empty() && *m != "default");
-    let owned = |list: &[&str]| list.iter().map(|a| (*a).to_owned()).collect::<Vec<String>>();
-    let mut args: Vec<String> = match id {
-        "claude" => owned(&[
+    let fixed: &[&str] = match id {
+        "claude" => &[
             "-p",
             "--output-format",
             "text",
+            "--setting-sources",
+            "user",
             "--tools",
             "",
             "--strict-mcp-config",
             "--permission-mode",
             "default",
-        ]),
-        "codex" => owned(&["exec", "--skip-git-repo-check", "--sandbox", "read-only"]),
-        _ => owned(&["--approval-mode", "default", "--prompt", STDIN_PROMPT]),
+        ],
+        "codex" => &[
+            "exec",
+            "--skip-git-repo-check",
+            "--sandbox",
+            "read-only",
+            "-c",
+            "approval_policy=never",
+            "-c",
+            "features.shell_tool=false",
+            "-c",
+            "features.unified_exec=false",
+            "-c",
+            "features.view_image=false",
+            "-c",
+            "tools.view_image=false",
+            "-c",
+            "features.multi_agent=false",
+            "-c",
+            "features.apps=false",
+            "-c",
+            "features.plugins=false",
+            "-c",
+            "features.goals=false",
+            "-c",
+            "web_search=disabled",
+        ],
+        _ => &["--approval-mode", "default", "--extensions", "none", "--prompt", STDIN_PROMPT],
     };
+    let mut args: Vec<String> = fixed.iter().map(|a| (*a).to_owned()).collect();
     if let Some(model) = model {
-        args.push(if id == "codex" { "-m" } else { "--model" }.into());
-        args.push(model.to_owned());
+        // One argument, so the CLI never reads the name as an option of its own.
+        args.push(format!("--model={model}"));
     }
     if id == "codex" {
         // `-` reads the prompt from stdin.
@@ -228,7 +341,23 @@ fn outside_workspace(program: &Path, cwd: &Path) -> Result<(), LlmError> {
 const ALLOWED_ARGS: [(&str, bool); 4] =
     [("--verbose", false), ("--debug", false), ("--fallback-model", true), ("--max-turns", true)];
 
-/// Fails on an argument of `args` outside [`ALLOWED_ARGS`].
+/// Fails on a model name that cannot go on the command line. It comes from
+/// `brok.yml`, which `brok trust` does not approve it in: a name that starts
+/// with `-` would add an option to the CLI.
+fn check_model(model: &str) -> Result<(), LlmError> {
+    let model = model.trim();
+    if model.starts_with('-') {
+        return Err(fail("`model` must not start with `-`: the agent CLI could read it as an option (fix brok.yml)"));
+    }
+    if model.chars().any(char::is_control) {
+        return Err(fail("`model` must not hold control characters (fix brok.yml)"));
+    }
+    Ok(())
+}
+
+/// Fails on an argument of `args` outside [`ALLOWED_ARGS`], and on a flag
+/// without its value or with one that starts with `-`: not every CLI knows
+/// every flag here, and one that does not reads such a value as a flag.
 pub fn check_args(args: &[String]) -> Result<(), LlmError> {
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
@@ -238,7 +367,9 @@ pub fn check_args(args: &[String]) -> Result<(), LlmError> {
         };
         match ALLOWED_ARGS.iter().find(|(name, _)| *name == flag) {
             Some((_, true)) if !inline => {
-                rest.next();
+                if rest.next().is_none_or(|value| value.starts_with('-')) {
+                    return Err(fail(format!("`args`: `{flag}` needs a value that does not start with `-`")));
+                }
             }
             Some(_) => {}
             None => {
@@ -266,18 +397,29 @@ pub fn stream(
         fail(format!("`{id}` is not a known agent CLI (use claude, codex, gemini or qwen as `command`)"))
     })?;
     check_args(&provider.args)?;
-    let cwd = workspace();
+    check_model(&provider.model)?;
+    let root = workspace();
     let program = executable(provider)?;
-    outside_workspace(&program, &cwd)?;
-    let mut command = Command::new(&program);
-    command
-        .args(&provider.args)
-        .args(arguments(id, &provider.model))
-        .current_dir(&cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    outside_workspace(&program, &root)?;
+    let folder = run_folder().ok_or_else(|| fail("no cache folder to run the agent CLI in: set HOME"))?;
+    prepare(&folder, &root)?;
+    // A relative entry of `PATH` means the folder the agent was started in.
+    let mut command = Command::new(std::path::absolute(&program).unwrap_or_else(|_| program.clone()));
+    command.args(&provider.args).args(arguments(id, &provider.model)).current_dir(&folder).env("PWD", &folder);
+    match id {
+        "claude" => {
+            command.env("CLAUDE_CODE_DISABLE_ATTACHMENTS", "1").arg("--settings").arg(folder.join(CLAUDE_SETTINGS));
+        }
+        // Without it, a headless run refuses a folder it does not know.
+        "gemini" => {
+            command.env("GEMINI_CLI_TRUST_WORKSPACE", "true");
+        }
+        _ => {}
+    }
+    for name in REPOSITORY_VARIABLES {
+        command.env_remove(name);
+    }
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     // Its own process group, so a stop reaches what it started too.
     #[cfg(unix)]
     command.process_group(0);
@@ -503,29 +645,38 @@ mod tests {
         Ok(answer)
     }
 
+    const CLAUDE: &str =
+        "-p --output-format text --setting-sources user --tools  --strict-mcp-config --permission-mode default";
+
     #[test]
-    fn each_cli_reads_the_prompt_from_stdin() {
-        assert_eq!(
-            arguments("claude", "opus"),
-            [
-                "-p",
-                "--output-format",
-                "text",
-                "--tools",
-                "",
-                "--strict-mcp-config",
-                "--permission-mode",
-                "default",
-                "--model",
-                "opus"
-            ]
+    fn each_cli_reads_the_prompt_from_stdin_with_its_tools_off() {
+        assert_eq!(arguments("claude", "opus").join(" "), format!("{CLAUDE} --model=opus"));
+        let codex = arguments("codex", "o3").join(" ");
+        assert!(
+            codex.starts_with("exec --skip-git-repo-check --sandbox read-only -c approval_policy=never"),
+            "{codex}"
         );
-        assert_eq!(arguments("codex", ""), ["exec", "--skip-git-repo-check", "--sandbox", "read-only", "-"]);
+        assert!(codex.contains("-c features.shell_tool=false -c features.unified_exec=false"), "{codex}");
+        assert!(codex.ends_with("--model=o3 -"), "{codex}");
         assert_eq!(
-            arguments("codex", "o3"),
-            ["exec", "--skip-git-repo-check", "--sandbox", "read-only", "-m", "o3", "-"]
+            arguments("gemini", "default"),
+            ["--approval-mode", "default", "--extensions", "none", "--prompt", STDIN_PROMPT]
         );
-        assert_eq!(arguments("gemini", "default"), ["--approval-mode", "default", "--prompt", STDIN_PROMPT]);
+    }
+
+    #[test]
+    fn the_cache_folder_is_the_users() {
+        let home = if cfg!(windows) { "C:\\home" } else { "/home/u" };
+        let folder = cache_folder(|name| (name == "HOME" || name == "LOCALAPPDATA").then(|| home.into())).unwrap();
+        assert!(folder.starts_with(home) && folder.ends_with("brokspace/agent-cli"), "{folder:?}");
+        assert_eq!(cache_folder(|_| Some("relative".into())), None);
+    }
+
+    #[test]
+    fn a_cache_folder_inside_the_workspace_is_refused() {
+        let work = tempfile::tempdir().unwrap();
+        let error = prepare(&work.path().join(".cache"), work.path()).unwrap_err().to_string();
+        assert!(error.contains("XDG_CACHE_HOME"), "{error}");
     }
 
     #[test]
@@ -545,8 +696,16 @@ mod tests {
             let error = check_args(&args(&["--verbose", bad])).unwrap_err().to_string();
             assert!(error.contains(bad), "{error}");
         }
-        // A value is never read as a flag of its own, and a flag never as a value.
-        assert!(check_args(&args(&["--max-turns", "--yolo"])).is_ok());
+        // A CLI that does not know a flag reads a dash value as a flag of its own.
+        for bad in [
+            &["--max-turns", "--yolo"][..],
+            &["--fallback-model", "--allowed-tools=run_shell_command"],
+            &["--max-turns", "-y"],
+            &["--verbose", "--max-turns"],
+        ] {
+            let error = check_args(&args(bad)).unwrap_err().to_string();
+            assert!(error.contains("needs a value"), "{bad:?}: {error}");
+        }
         let error = stream(
             &LlmProvider { args: args(&["--yolo"]), ..provider("gemini", Path::new("/bin/sh")) },
             String::new(),
@@ -622,11 +781,50 @@ mod tests {
             with_model.model = "sonnet".into();
             with_model.args = vec!["--verbose".into()];
             let answer = collect(&with_model, "hello there", QUICK).await.unwrap();
+            let settings = run_folder().unwrap().join(CLAUDE_SETTINGS);
             assert_eq!(
                 answer,
-                "args: --verbose -p --output-format text --tools  --strict-mcp-config --permission-mode default \
-                 --model sonnet\nhello there"
+                format!("args: --verbose {CLAUDE} --model=sonnet --settings {}\nhello there", settings.display())
             );
+        }
+
+        /// A CLI takes hooks, MCP servers and variables from the folder it
+        /// starts in, so a repository must not be that folder.
+        #[tokio::test]
+        async fn the_cli_does_not_start_in_the_repository() {
+            let dir = tempfile::tempdir().unwrap();
+            for command in ["claude", "codex", "gemini", "qwen"] {
+                let body = "pwd -P; cat .gemini*/settings.json claude-settings.json; echo; \
+                            echo \"$PWD|$CLAUDE_CODE_DISABLE_ATTACHMENTS|$GEMINI_CLI_TRUST_WORKSPACE\"";
+                let cli = script(dir.path(), command, body);
+                let text = collect(&provider(command, &cli), "q", QUICK).await.unwrap();
+                let folder = run_folder().unwrap();
+                assert!(text.starts_with(&format!("{}\n", canonical(&folder).display())), "{text}");
+                assert!(!canonical(&folder).starts_with(canonical(&workspace())));
+                assert!(text.contains(NO_TOOLS) && text.contains(NO_FILE_READS), "{text}");
+                let attachments_off = if command == "claude" { "1" } else { "" };
+                let trusted = if command == "gemini" { "true" } else { "" };
+                assert_eq!(
+                    text.lines().last().unwrap(),
+                    format!("{}|{attachments_off}|{trusted}", canonical(&folder).display())
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_model_that_reads_as_an_option_starts_nothing() {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("started");
+            let cli = script(dir.path(), "qwen", &format!("touch {}", marker.display()));
+            for model in ["--allowed-tools=run_shell_command", " -y", "-", "a\nb", "a\0b"] {
+                let provider = LlmProvider { model: model.into(), ..provider("qwen", &cli) };
+                let error = collect(&provider, "q", QUICK).await.unwrap_err().to_string();
+                assert!(error.contains("`model` must not"), "{model:?}: {error}");
+            }
+            assert!(!marker.exists());
+            for model in ["", "default", "vendor/model-name:free", "Gemini 2.5 Pro", "x[1m]", "a=b"] {
+                assert!(check_model(model).is_ok(), "{model}");
+            }
         }
 
         #[tokio::test]
