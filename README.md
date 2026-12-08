@@ -151,17 +151,23 @@ llm:
 ```
 
 - `command` is `claude`, `codex`, `gemini` or `qwen`; `path` (absolute, a file or the folder holding it) wins over
-  `PATH`; `model` empty or `default` keeps the CLI's own. `args` may only hold `--verbose`, `--debug`, `--fallback-model`
-  and `--max-turns`; anything else (`--yolo`, `--dangerously-skip-permissions`, `--sandbox`, `-c`, ...) is refused.
-- The CLI runs as a subprocess in the workspace root, the prompt (context, history and question, secrets masked)
-  on stdin; what it prints is streamed as the answer. A CLI inside the workspace is refused, and `BROK_*`
-  variables (the bus token) are not passed on. The rest of the environment is, including unrelated `*_API_KEY`
-  variables.
-- **The CLI's own tools are off or read-only**, since brok's permissions do not cover them: Claude Code runs with
-  `--tools ""` and no MCP servers; Codex with `--sandbox read-only`; Gemini CLI and Qwen Code in the `default`
-  approval mode, where a non-interactive run cannot edit files or run commands. Codex, Gemini CLI and Qwen Code can
-  still read files in the workspace (`.env` included) beyond brok's `fs` grants: use Claude Code, or an
-  OpenAI-compatible provider, when that matters.
+  `PATH`; `model` empty or `default` keeps the CLI's own. A `model` that starts with `-` or holds control characters is
+  refused, and the name reaches the CLI as a single `--model=<name>` argument. `args` may only hold `--verbose`, `--debug`,
+  `--fallback-model` and `--max-turns`, the last two with a value that does not start with `-`; anything else (`--yolo`,
+  `--dangerously-skip-permissions`, `--sandbox`, `-c`, ...) is refused.
+- The CLI runs as a subprocess, the prompt (context, history and question, secrets masked) on stdin; what it prints
+  is streamed as the answer. A CLI inside the workspace is refused, and `BROK_*` variables (the bus token) are not
+  passed on. The rest of the environment is, including unrelated `*_API_KEY` variables.
+- **It never runs in the repository**, because a CLI takes settings from the folder it starts in: hooks and MCP
+  servers that run commands, variables that send its API key elsewhere. It runs in an empty folder of yours,
+  `brokspace/agent-cli` in your cache folder (the one brok uses), where the agent writes the settings that turn
+  tools off. Project settings, instructions and keys (`.claude/`, `.codex/`, `.gemini/`, `.qwen/`, `.mcp.json`,
+  `.env`, `CLAUDE.md`, `AGENTS.md`) are not read; your own, in your home directory, are.
+- **The CLI's own tools are off**, since brok's permissions do not cover them: Claude Code runs with `--tools ""`,
+  no MCP servers and only your settings, and an `@path` in the prompt attaches no file; Codex without its shell,
+  image and web tools, in its read-only sandbox (your Codex MCP servers still start); Gemini CLI and Qwen Code in the
+  `default` approval mode with no built-in tools or extensions. Claude Code must be 2.0.31 or newer; keep Codex
+  up to date, since older releases may keep a tool that reads files.
 - **The CLI handles its own login.** The agent never opens its credential or configuration files (a test looks
   for their usual paths in the sources, a tripwire rather than a guarantee). When the CLI fails, the error carries the start and end of its stderr (or of its stdout when stderr is empty) and the command that starts its login
   flow, for example `codex login`.
