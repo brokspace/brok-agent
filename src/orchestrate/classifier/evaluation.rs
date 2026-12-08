@@ -96,7 +96,7 @@ mod with_model {
         let decision = route(llm, &settings.orchestration, task, Explicit::default(), hint).unwrap();
         let (name, provider) = llm.resolve(Some(decision.provider)).unwrap();
         let target = Target { name, provider, settings: tuned(&settings, provider, false) };
-        let prepared = prepare(&target, "You answer questions.", &ask, &[]).unwrap();
+        let prepared = prepare(&target, "You answer questions.", &ask, &[], None).unwrap();
         let tokens = prepared.messages.iter().map(|m| estimate_tokens(&m.content)).sum();
         let opened = start(prepared).await.unwrap();
         (opened.provider, tokens)
