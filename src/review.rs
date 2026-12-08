@@ -1,7 +1,8 @@
 //! Pre-indexation review: selected files are sent to the LLM before the
 //! `file:changed` event that triggers indexing is published.
 
-use std::path::PathBuf;
+use std::io::Read as _;
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::Context;
 use brok_sdk::BrokClient;
@@ -70,10 +71,10 @@ impl Reviewer {
     }
 
     async fn review(&self, path: &str) -> anyhow::Result<Option<ReviewResult>> {
-        let bytes = match tokio::fs::read(self.root.join(path)).await {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
+        let (root, file) = (self.root.clone(), path.to_owned());
+        let Some(bytes) = tokio::task::spawn_blocking(move || read_without_links(&root, &file)).await?? else {
+            tracing::debug!(path, "not reviewed: gone, or not a file of the workspace itself");
+            return Ok(None);
         };
         let head = &bytes[..bytes.len().min(self.max_bytes)];
         if head.contains(&0) {
@@ -86,6 +87,72 @@ impl Reviewer {
         let answer = self.llm.complete(&messages).await?;
         Ok(Some(parse_review(path, &answer)))
     }
+}
+
+/// The content of the workspace file `path`, or `None` when there is no such
+/// file. A repository can commit a symbolic link to anything of the user's, so
+/// none is followed below `root`, in the file or a folder on the way to it, as
+/// brok's indexer follows none. `root` itself may be reached through a link.
+fn read_without_links(root: &Path, path: &str) -> std::io::Result<Option<Vec<u8>>> {
+    // Editors save by replacing the file: look again before giving up.
+    for _ in 0..3 {
+        // Before opening: a pipe would block.
+        let Some(before) = metadata_without_links(root, path)? else { return Ok(None) };
+        if !before.is_file() {
+            return Ok(None);
+        }
+        let mut file = match std::fs::File::open(root.join(path)) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        // Replaced by a link between the look and the open, as a checkout does?
+        let opened = file.metadata()?;
+        if metadata_without_links(root, path)?.is_some_and(|after| same_file(&opened, &after)) {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            return Ok(Some(bytes));
+        }
+    }
+    Ok(None)
+}
+
+/// What is at `path` under `root`; `None` when there is nothing, when a link is
+/// on the way or when `path` names something outside `root`.
+fn metadata_without_links(root: &Path, path: &str) -> std::io::Result<Option<std::fs::Metadata>> {
+    let mut at = root.to_path_buf();
+    let mut found = None;
+    for component in Path::new(path).components() {
+        let Component::Normal(part) = component else { return Ok(None) };
+        at.push(part);
+        match std::fs::symlink_metadata(&at) {
+            // On Windows a junction counts as a link too.
+            Ok(metadata) if metadata.file_type().is_symlink() => return Ok(None),
+            Ok(metadata) => found = Some(metadata),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(found)
+}
+
+#[cfg(unix)]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
+/// The standard library has no file id for Windows yet; the time of creation
+/// tells another file apart.
+#[cfg(windows)]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    b.is_file() && a.creation_time() == b.creation_time()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn same_file(_: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    b.is_file()
 }
 
 fn glob_set(patterns: &[String]) -> Result<GlobSet, globset::Error> {
@@ -148,6 +215,42 @@ mod tests {
         let r = parse_review("a.rs", "looks mostly fine but check the unwrap");
         assert_eq!(r.verdict, ReviewVerdict::Warn);
         assert_eq!(r.summary, "looks mostly fine but check the unwrap");
+    }
+
+    #[test]
+    fn reads_only_files_of_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "fn a() {}").unwrap();
+        std::fs::write(dir.path().join("private"), "private").unwrap();
+        let read = |path: &str| read_without_links(&root, path).unwrap();
+        assert_eq!(read("src/a.rs").as_deref(), Some("fn a() {}".as_bytes()));
+        let absolute = dir.path().join("private").to_string_lossy().into_owned();
+        for path in ["", "src", "gone.rs", "../private", "src/../../private", absolute.as_str()] {
+            assert_eq!(read(path), None, "{path}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn follows_no_link() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let (root, outside) = (dir.path().join("workspace"), dir.path().join("outside"));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("config"), "private").unwrap();
+        std::fs::write(root.join("src/a.rs"), "fn a() {}").unwrap();
+        symlink(outside.join("config"), root.join("src/out")).unwrap();
+        symlink("a.rs", root.join("src/in")).unwrap();
+        symlink(&outside, root.join("cfg")).unwrap();
+        for path in ["src/out", "src/in", "cfg/config"] {
+            assert_eq!(read_without_links(&root, path).unwrap(), None, "{path}");
+        }
+        // The workspace itself may be behind a link, as under `/var` on macOS.
+        symlink(&root, dir.path().join("alias")).unwrap();
+        assert!(read_without_links(&dir.path().join("alias"), "src/a.rs").unwrap().is_some());
     }
 
     #[test]

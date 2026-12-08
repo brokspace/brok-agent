@@ -12,7 +12,7 @@ The default system shard of [Brokspace](https://github.com/brokspace/brok). `bro
 | Responsibility | How |
 |---|---|
 | **Change tracking** | In every repository of the workspace (the root repository, its submodules and independent repositories cloned inside it), notices changes through file system events (polling is the fallback, see `watch`), fingerprints dirty files and follows `HEAD`: after a commit, pull, checkout or rebase, the files that differ between the old and new commit are reported too. Only what changed is published as `file:changed`, so the core indexer stays fresh. |
-| **Pre-indexation review** | Optionally sends changed files matching glob filters (e.g. `src/api/**`, never `**/*.md`) to an LLM before publishing `file:changed`, and reports a `review:result` with a `pass` / `warn` / `fail` verdict. |
+| **Pre-indexation review** | Optionally sends changed files matching glob filters (e.g. `src/api/**`, never `**/*.md`) to an LLM before publishing `file:changed`, and reports a `review:result` with a `pass` / `warn` / `fail` verdict. Symbolic links are never followed. |
 | **Answers (RAG)** | Handles `brok ask`: hybrid search over the local index, context assembly within a budget, secret redaction, then streams the answer from any OpenAI-compatible API. |
 
 ## Multi-repo workspaces
