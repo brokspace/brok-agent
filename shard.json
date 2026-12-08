@@ -54,24 +54,24 @@
   },
   "releases": {
     "linux-aarch64": {
-      "url": "https://github.com/brokspace/brok-agent/releases/download/v0.11.0/brok-agent-linux-aarch64",
-      "sha256": "4628b212cf72f68d9aeba3e1c74ff20e43ad54e3ab3e55cb45226eebd07b69dc"
+      "url": "https://github.com/brokspace/brok-agent/releases/download/v0.11.1/brok-agent-linux-aarch64",
+      "sha256": "ca3df8834bdb8b60f7d3b29d09c7365e6ffeeac5ee9c0451bbac9d7b41334860"
     },
     "linux-x86_64": {
-      "url": "https://github.com/brokspace/brok-agent/releases/download/v0.11.0/brok-agent-linux-x86_64",
-      "sha256": "c8126994f517dd04f9c14fcb041b0a2262c2be02cc161dedc6e1b72e91e116bb"
+      "url": "https://github.com/brokspace/brok-agent/releases/download/v0.11.1/brok-agent-linux-x86_64",
+      "sha256": "86f3e85232c811d3f09b9ac93441f8708770a3c9dd97f9a17d34c1898fb0d6b1"
     },
     "macos-aarch64": {
-      "url": "https://github.com/brokspace/brok-agent/releases/download/v0.11.0/brok-agent-macos-aarch64",
-      "sha256": "3c056f04b8c915ad31650f5429ad2b5de07ab5461f7a1327d37fc8f2d6faa441"
+      "url": "https://github.com/brokspace/brok-agent/releases/download/v0.11.1/brok-agent-macos-aarch64",
+      "sha256": "63db9338baeea799f8ce4bc04c44943ee8e76e1eada4d0219dfd9e2b32eca7b8"
     },
     "macos-x86_64": {
-      "url": "https://github.com/brokspace/brok-agent/releases/download/v0.11.0/brok-agent-macos-x86_64",
-      "sha256": "ead6bb3a881f490c9e8a4995ce2e4b4baded879ff71f4bc05c1b541cc3db39c7"
+      "url": "https://github.com/brokspace/brok-agent/releases/download/v0.11.1/brok-agent-macos-x86_64",
+      "sha256": "0197eac3f56f91744830493afdc72c5b7105749ad1eea48da1fd53e5b67cdc93"
     },
     "windows-x86_64": {
-      "url": "https://github.com/brokspace/brok-agent/releases/download/v0.11.0/brok-agent-windows-x86_64.exe",
-      "sha256": "4b56421ffabd62d20f8552908dc0993275b0d4b8c7b97c3b39768fe4f29c8a1c"
+      "url": "https://github.com/brokspace/brok-agent/releases/download/v0.11.1/brok-agent-windows-x86_64.exe",
+      "sha256": "db7893c516b664ac1cb01286a4f48ddcedd933a9ec40a5a205933f4c413d130b"
     }
   }
 }
