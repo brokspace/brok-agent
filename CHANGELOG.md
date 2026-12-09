@@ -14,6 +14,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ### Security
 
 - The pre-indexation review never sends a file that holds credentials (`.env*`, `*.pem`, `*.key`, SSH keys, `.npmrc`, `credentials.json` and similar) to the model, whatever `review.include` says (GHSA-9gxf-8q2w-9xr7).
+- The agent takes the answer to `index:search` only from `brok-index`, as it already did for `index:pack` (GHSA-49rv-776m-mh86).
 
 ## [0.11.2] - 2026-12-08
 
