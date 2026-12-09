@@ -12,7 +12,7 @@ The default system shard of [Brokspace](https://github.com/brokspace/brok). `bro
 | Responsibility | How |
 |---|---|
 | **Change tracking** | In every repository of the workspace (the root repository, its submodules and independent repositories cloned inside it), notices changes through file system events (polling is the fallback, see `watch`), fingerprints dirty files and follows `HEAD`: after a commit, pull, checkout or rebase, the files that differ between the old and new commit are reported too. Only what changed is published as `file:changed`, so the core indexer stays fresh. |
-| **Pre-indexation review** | Optionally sends changed files matching glob filters (e.g. `src/api/**`, never `**/*.md`) to an LLM before publishing `file:changed`, and reports a `review:result` with a `pass` / `warn` / `fail` verdict. Symbolic links are never followed. |
+| **Pre-indexation review** | Optionally sends changed files matching glob filters (e.g. `src/api/**`, never `**/*.md`) to an LLM before publishing `file:changed`, and reports a `review:result` with a `pass` / `warn` / `fail` verdict. Symbolic links are never followed, and files that hold credentials are never sent. |
 | **Answers (RAG)** | Handles `brok ask`: hybrid search over the local index and a [Context Pack](#context-packs) of the question, context assembly within a budget, secret redaction, then streams the answer from any OpenAI-compatible API. |
 
 ## Multi-repo workspaces
@@ -91,8 +91,8 @@ shards:
 | `context.prefer_modified` | `true` | With adaptive retrieval, rank chunks of the files you are changing (uncommitted) and their tests a little higher. A boost, not a jump: a clearly better hit elsewhere still wins. |
 | `context.pack` | `true` | Add a [Context Pack](#context-packs) of the question to the context, when brok offers it. |
 | `system_prompt` | built in | Replaces the default system prompt. |
-| `review.enabled` | `false` | Turns the pre-indexation review on. |
-| `review.include` / `review.exclude` | `["src/api/**"]` / `["**/*.md"]` | Globs relative to the workspace root (`*` does not cross `/`). |
+| `review.enabled` | `false` | Turns the pre-indexation review on. When `brok.yml` of a repository turns it on, newer brok versions keep it off until you approve it with `brok trust`. |
+| `review.include` / `review.exclude` | `["src/api/**"]` / `["**/*.md"]` | Globs relative to the workspace root (`*` does not cross `/`). A file that holds credentials (`.env*` except `.env.example`, `.env.sample` and `.env.template`; `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `*.kdbx`, `*.asc`, `*.gpg`; `id_rsa`, `id_dsa`, `id_ecdsa` and `id_ed25519` files; `.npmrc`, `.netrc`, `.pypirc`, `.git-credentials`, `credentials`, `credentials.json`, `secrets.json`, `secrets.yml`, `secrets.yaml`) is never reviewed, whatever `include` says. |
 | `review.provider` | `llm.default` | Provider used for reviews. |
 | `review.max_file_kb` | `32` | Bytes of each file sent for review. |
 | `orchestration.enabled` | `false` | Chooses the model by role instead of always using `llm.default` (needs brok 0.18 or newer for `llm.roles`; [ADR 0022](https://github.com/brokspace/brok/blob/main/docs/adr/0022-orchestration-boundary.md)). Off: every question takes the single-model path as before. |
@@ -360,6 +360,7 @@ end with the agent.
 ## Guardrails
 
 - Prompts must be non-empty and at most 16 000 characters.
+- A file that holds credentials is never sent for review, whatever `review.include` says (see `review.include` above). The scrubbing below is a second line of defence, not a guarantee.
 - Retrieved context and files sent for review are scrubbed of AWS keys, GitHub/Slack tokens, `sk-` style
   API keys, PEM private keys and `password = "..."` style assignments before leaving the machine.
 
