@@ -1,6 +1,6 @@
 {
   "name": "brok-agent",
-  "version": "0.11.2",
+  "version": "0.12.0",
   "description": "Default Brokspace system shard: git change tracking, pre-indexation review and RAG answers",
   "authors": [
     "Brokspace contributors"
@@ -42,7 +42,8 @@
     "review:result",
     "agent:ask.*",
     "agent:run.*",
-    "index:search"
+    "index:search",
+    "index:pack"
   ],
   "build": {
     "command": [

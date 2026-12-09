@@ -11,7 +11,7 @@ use futures_util::{StreamExt, stream};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::Deserialize;
 
-use crate::guardrails::redact_secrets;
+use crate::guardrails::{is_credential_file, redact_secrets};
 use crate::llm::{LlmClient, Message};
 use crate::settings::{LlmConfig, ReviewSettings};
 
@@ -47,9 +47,11 @@ impl Reviewer {
         }))
     }
 
-    /// Whether `path` (workspace relative) is subject to review.
+    /// Whether `path` (workspace relative) is subject to review. A file that holds
+    /// credentials never is, whatever `review.include` says: its text would go to
+    /// the model, and a masked pattern is no guarantee.
     pub fn selects(&self, path: &str) -> bool {
-        self.include.is_match(path) && !self.exclude.is_match(path)
+        !is_credential_file(path) && self.include.is_match(path) && !self.exclude.is_match(path)
     }
 
     /// Reviews every selected path and publishes one [`ReviewResult`] each.
@@ -251,6 +253,28 @@ mod tests {
         // The workspace itself may be behind a link, as under `/var` on macOS.
         symlink(&root, dir.path().join("alias")).unwrap();
         assert!(read_without_links(&dir.path().join("alias"), "src/a.rs").unwrap().is_some());
+    }
+
+    /// A reviewer that includes everything, with the settings a repository can write.
+    fn reviewer_of_everything() -> Reviewer {
+        let llm: LlmConfig = serde_json::from_value(serde_json::json!({
+            "default": "m", "providers": { "m": { "base_url": "http://127.0.0.1:9/v1", "model": "x" } }
+        }))
+        .unwrap();
+        let settings =
+            ReviewSettings { enabled: true, include: vec!["**".into()], exclude: Vec::new(), ..Default::default() };
+        Reviewer::new(&settings, &llm, PathBuf::from("/nowhere")).unwrap().expect("enabled")
+    }
+
+    #[test]
+    fn files_that_hold_credentials_are_never_reviewed() {
+        let reviewer = reviewer_of_everything();
+        for path in [".env", "app/.env.local", "keys/server.pem", "deploy/id_ed25519", ".npmrc", "config/secrets.yml"] {
+            assert!(!reviewer.selects(path), "{path} would go to the model");
+        }
+        for path in ["src/main.rs", ".env.example", "README.md"] {
+            assert!(reviewer.selects(path), "{path}");
+        }
     }
 
     #[test]

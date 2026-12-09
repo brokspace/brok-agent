@@ -1,7 +1,8 @@
 //! Retrieval augmented answers for `agent:ask`.
 //!
-//! Pipeline: validate prompt → hybrid search through the core index service
-//! → assemble and redact context → stream the answer from the LLM back to
+//! Pipeline: validate prompt → hybrid search through the core index service,
+//! and a Context Pack of it ([`crate::pack`]) → assemble and redact context →
+//! stream the answer from the LLM back to
 //! the requester as `agent:ask.chunk` replies, closed by `agent:ask.done`
 //! (or `agent:ask.error`).
 
@@ -19,6 +20,7 @@ use crate::llm::{LlmClient, LlmError, Message, Meter, explain};
 use crate::orchestrate::classifier::Service;
 use crate::orchestrate::routing::{Explicit, Recommendation, Role, Task, route};
 use crate::orchestrate::workflow::{self, Run};
+use crate::pack;
 use crate::settings::{AgentSettings, LlmConfig, LlmProvider, Workflow};
 
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -44,6 +46,13 @@ pub struct AssembledContext {
 /// get their chance; the first hit is truncated rather than dropped so there
 /// is always some context when anything was found. Output follows rank order.
 pub fn assemble_limited(hits: &[SearchHit], limit: Limit) -> AssembledContext {
+    assemble(hits, limit, false)
+}
+
+/// [`assemble_limited`]. A truncated first hit can cost a little over `limit`
+/// (more when it is not ASCII); with `strict` it is cut until it does not, as
+/// what follows a Context Pack must.
+fn assemble(hits: &[SearchHit], limit: Limit, strict: bool) -> AssembledContext {
     let mut context = AssembledContext::default();
     let mut used = 0;
     let max = limit.amount();
@@ -65,8 +74,19 @@ pub fn assemble_limited(hits: &[SearchHit], limit: Limit) -> AssembledContext {
             if !context.sources.is_empty() {
                 continue;
             }
-            block = block.chars().take(limit.with_amount(max).max_chars()).collect();
-            block.push_str("\n```\n");
+            let mut keep = limit.with_amount(max).max_chars();
+            let whole = std::mem::take(&mut block);
+            loop {
+                block = whole.chars().take(keep).collect();
+                block.push_str("\n```\n");
+                if !strict || keep == 0 || limit.cost(&block) <= max {
+                    break;
+                }
+                keep = keep * 3 / 4;
+            }
+            if strict && limit.cost(&block) > max {
+                break;
+            }
             cost = limit.cost(&block).min(max);
         }
         used += cost;
@@ -88,6 +108,28 @@ pub fn assemble_limited(hits: &[SearchHit], limit: Limit) -> AssembledContext {
 #[cfg(test)]
 fn assemble_context(hits: &[SearchHit], max_chars: usize) -> AssembledContext {
     assemble_limited(hits, Limit::Chars(max_chars))
+}
+
+/// The context of one prompt within `limit`: `pack`, when it fits its share,
+/// then the search results it does not repeat. Without a pack, or one too big,
+/// it is [`assemble_limited`]. The flag says whether the pack is in.
+pub fn assemble_with(hits: &[SearchHit], pack: Option<&ContextPack>, limit: Limit) -> (AssembledContext, bool) {
+    let Some((pack, placed)) = pack.and_then(|p| Some((p, pack::place(p, limit)?))) else {
+        return (assemble_limited(hits, limit), false);
+    };
+    let results = assemble(&pack::without_repeated(hits, pack), pack::rest(limit, &placed.block), true);
+    let mut context = AssembledContext { text: placed.block, sources: placed.sources, redactions: placed.redactions };
+    if !results.text.is_empty() {
+        context.text.push_str(pack::RESULTS_HEADING);
+        context.text.push_str(&results.text);
+    }
+    for source in results.sources {
+        if !context.sources.contains(&source) {
+            context.sources.push(source);
+        }
+    }
+    context.redactions += results.redactions;
+    (context, true)
 }
 
 /// The user message combining question and context.
@@ -406,14 +448,34 @@ async fn answer_one(
 
     let limit = ask.context_chunks.unwrap_or(settings.context_chunks);
     let candidates = if adaptive { (limit * 2).min(64) } else { limit };
+    let fallbacks: Vec<Target<'_>> = llm
+        .fallbacks_for(provider_name)
+        .into_iter()
+        .map(|(name, provider)| Target { name, provider, settings: tuned(settings, provider, true) })
+        .collect();
     if let Some(control) = control {
         control.step("search", StepKind::Read, "Search the workspace index").await;
     }
+    // `None`: no workspace context was asked for, so no pack either.
+    let mut pack: Option<Result<ContextPack, String>> = None;
     let mut hits = if candidates == 0 {
         Vec::new()
     } else {
         let search = retrieval_request(&ask, candidates, members);
-        match client.call::<SearchRequest, SearchResults>(&search, SEARCH_TIMEOUT).await {
+        // Asked first, built while the search runs.
+        let contexts: Vec<Limit> = std::iter::once(&primary)
+            .chain(&fallbacks)
+            .map(|target| Budget::plan(&target.settings, &system, &ask).context)
+            .collect();
+        let asked = ask_pack(client, settings, &search.query, &contexts).await;
+        let searched = pack::ask_index::<SearchRequest, SearchResults>(client, &search, SEARCH_TIMEOUT).await;
+        pack = Some(match (asked, &searched) {
+            (Err(why), _) => Err(why),
+            // The same service answers both: no reason to wait for the pack.
+            (Ok(_), Err(_)) => Err("the index service did not answer the search".into()),
+            (Ok(asked), Ok(_)) => asked.receive().await,
+        });
+        match searched {
             Ok(results) => results.hits,
             Err(e) => {
                 tracing::warn!(error = %e, "context search failed; answering without workspace context");
@@ -421,6 +483,28 @@ async fn answer_one(
             }
         }
     };
+    if let Some(found) = &pack {
+        let label = match found {
+            Ok(pack) => {
+                let report = pack::used(pack);
+                tracing::info!(
+                    items = report.items,
+                    left_out = report.omitted,
+                    cut_to_fit = report.cut_to_fit,
+                    index = %pack.index.status,
+                    "using a Context Pack"
+                );
+                pack::label(&report)
+            }
+            Err(why) => {
+                tracing::info!(reason = %why, "answering without a Context Pack");
+                format!("No Context Pack: {why}")
+            }
+        };
+        if let Some(control) = control {
+            control.step("pack", StepKind::Read, &label).await;
+        }
+    }
     let tuning = &settings.context;
     if adaptive && tuning.prefer_modified {
         let dirty = dirty.read().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -430,19 +514,15 @@ async fn answer_one(
         hits = deduplicate(hits);
     }
 
-    let fallbacks: Vec<Target<'_>> = llm
-        .fallbacks_for(provider_name)
-        .into_iter()
-        .map(|(name, provider)| Target { name, provider, settings: tuned(settings, provider, true) })
-        .collect();
     if let Some(control) = control {
         control.step("model", StepKind::Network, &format!("Ask {provider_name}")).await;
     }
+    let found = pack.as_ref().and_then(|pack| pack.as_ref().ok());
     let mut answer = if workflow != Workflow::Single {
-        let run = Run { llm, settings, ask: &ask, hits: &hits, system: &system, workflow };
+        let run = Run { llm, settings, ask: &ask, hits: &hits, pack: found, system: &system, workflow };
         workflow::run(&run).await?
     } else {
-        open_with_fallback(primary, fallbacks, &system, &ask, &hits, FIRST_RESPONSE_TIMEOUT).await?
+        open_with_fallback(primary, fallbacks, &system, &ask, &hits, found, FIRST_RESPONSE_TIMEOUT).await?
     };
     let mut delta = answer.first.take();
     while let Some(text) = delta {
@@ -458,7 +538,31 @@ async fn answer_one(
     if let Some(usage) = usage {
         tracing::info!(input_tokens = usage.input_tokens, output_tokens = usage.output_tokens, "provider usage");
     }
-    Ok(AskDone { provider: answer.provider, model: answer.model, sources: answer.sources, steps: answer.steps, usage })
+    let pack = pack.map(|pack| match pack {
+        Ok(pack) if answer.packed => pack::used(&pack),
+        Ok(_) => PackUse::not_used("it does not fit the context budget of this model"),
+        Err(why) => PackUse::not_used(why),
+    });
+    let (provider, model, sources, steps) = (answer.provider, answer.model, answer.sources, answer.steps);
+    Ok(AskDone { provider, model, sources, steps, usage, pack })
+}
+
+/// Asks brok for the Context Pack of `query`, when it can: the error is why
+/// there is none.
+async fn ask_pack(
+    client: &BrokClient,
+    settings: &AgentSettings,
+    query: &str,
+    contexts: &[Limit],
+) -> Result<pack::Asked, String> {
+    if !settings.context.pack {
+        return Err("it is turned off (shards.brok-agent.settings.context.pack)".into());
+    }
+    if !settings.packs_offered {
+        return Err("this brok does not offer Context Packs over the bus: update brok".into());
+    }
+    let size = pack::size(contexts).ok_or("the context budget is too small for one")?;
+    pack::ask(client, query, size, pack::TIMEOUT).await
 }
 
 /// Tokens a fallback model is given when nothing says how much it takes:
@@ -495,6 +599,8 @@ pub(crate) struct Opened {
     pub(crate) provider: String,
     pub(crate) model: String,
     pub(crate) sources: Vec<SourceRef>,
+    /// Whether the Context Pack is in the prompt.
+    pub(crate) packed: bool,
     pub(crate) first: Option<Result<String, LlmError>>,
     pub(crate) rest: Deltas,
     /// The model calls of a workflow; empty for a single answer.
@@ -510,6 +616,8 @@ pub(crate) struct Prepared {
     pub(crate) client: LlmClient,
     pub(crate) messages: Vec<Message>,
     pub(crate) sources: Vec<SourceRef>,
+    /// Whether the Context Pack is in the prompt.
+    pub(crate) packed: bool,
 }
 
 /// How long a model that has a next one in line may send nothing before it is
@@ -526,6 +634,7 @@ async fn open_with_fallback(
     system: &str,
     ask: &AskRequest,
     hits: &[SearchHit],
+    pack: Option<&ContextPack>,
     wait: Duration,
 ) -> anyhow::Result<Opened> {
     let mut targets = fallbacks;
@@ -536,7 +645,7 @@ async fn open_with_fallback(
         // In range: `primary` is first, and the last one returns.
         let target = &targets[position];
         let next = targets.get(position + 1);
-        let error = match open(target, system, ask, hits, next.map(|_| wait)).await {
+        let error = match open(target, system, ask, hits, pack, next.map(|_| wait)).await {
             Ok(opened) => return Ok(opened),
             Err(error) => error,
         };
@@ -569,9 +678,10 @@ async fn open(
     system: &str,
     ask: &AskRequest,
     hits: &[SearchHit],
+    pack: Option<&ContextPack>,
     limit: Option<Duration>,
 ) -> Result<Opened, LlmError> {
-    start_within(prepare(target, system, ask, hits)?, limit).await
+    start_within(prepare(target, system, ask, hits, pack)?, limit).await
 }
 
 /// Fits the prompt to what `target` takes.
@@ -580,6 +690,7 @@ pub(crate) fn prepare(
     system: &str,
     ask: &AskRequest,
     hits: &[SearchHit],
+    pack: Option<&ContextPack>,
 ) -> Result<Prepared, LlmError> {
     let settings = &target.settings;
     let mut provider = target.provider.clone();
@@ -589,7 +700,7 @@ pub(crate) fn prepare(
     let model = LlmClient::new(&provider)?;
 
     let budget = Budget::plan(settings, system, ask);
-    let context = assemble_limited(hits, budget.context);
+    let (context, packed) = assemble_with(hits, pack, budget.context);
     if context.redactions > 0 {
         tracing::info!(count = context.redactions, "redacted secrets from the context");
     }
@@ -604,12 +715,13 @@ pub(crate) fn prepare(
         context = usage.context,
         budget = budget.max_input_tokens,
         sources = context.sources.len(),
+        context_pack = packed,
         "prompt assembled"
     );
     let mut messages = vec![Message::system(system)];
     messages.extend(history);
     messages.push(Message::user(user_message(&ask.prompt, &context.text)));
-    Ok(Prepared { name: target.name.to_owned(), client: model, messages, sources: context.sources })
+    Ok(Prepared { name: target.name.to_owned(), client: model, messages, sources: context.sources, packed })
 }
 
 /// Sends a prepared prompt and waits for the answer to start.
@@ -629,6 +741,7 @@ async fn start_within(prepared: Prepared, limit: Option<Duration>) -> Result<Ope
         provider: prepared.name,
         model: prepared.client.model().to_owned(),
         sources: prepared.sources,
+        packed: prepared.packed,
         first,
         rest,
         steps: Vec::new(),
@@ -1190,6 +1303,7 @@ pub(crate) mod tests {
             "sys",
             &ask("q"),
             &hits,
+            None,
             wait,
         )
         .await?;
@@ -1400,6 +1514,60 @@ pub(crate) mod tests {
         let ctx = assemble_limited(&hits, Limit::Tokens(50));
         assert_eq!(ctx.sources.len(), 1);
         assert!(estimate_tokens(&ctx.text) <= 55, "{}", estimate_tokens(&ctx.text));
+    }
+
+    /// Whatever the budget, the history, the hits and the size of the pack:
+    /// with a pack in it the context stays within its limit, the whole prompt
+    /// within the token budget, and without one it is what it always was.
+    #[test]
+    fn a_context_pack_stays_within_the_budget() {
+        let big = |c: char, n: usize| c.to_string().repeat(n);
+        let mut packed = 0;
+        for pack_chars in [10, 900, 2_500, 11_000, 40_000] {
+            let items = serde_json::json!([{ "ref": "src/a.rs:1-2", "path": "src/a.rs" }]);
+            let pack = crate::pack::tests::pack(&format!("# Context Pack\n{}", big('p', pack_chars)), items);
+            for hit_chars in [0, 50, 4_000, 30_000] {
+                // Characters that cost a token each stress the estimate most.
+                for c in ['x', 'ã'] {
+                    let hits: Vec<SearchHit> =
+                        ["a.rs", "b.rs", "c.rs"].map(|path| hit(path, &big(c, hit_chars))).into();
+                    for turns in [0, 1, 6] {
+                        let mut question = ask("why does the session end?");
+                        question.history = (0..turns)
+                            .flat_map(|n| {
+                                [
+                                    turn(ChatRole::User, &format!("{n} {}", big('q', 200))),
+                                    turn(ChatRole::Assistant, &big('a', 3_000)),
+                                ]
+                            })
+                            .collect();
+                        for max in [None, Some(0), Some(100), Some(700), Some(2_000), Some(8_000), Some(100_000)] {
+                            let mut settings = AgentSettings::default();
+                            settings.context.max_input_tokens = max;
+                            let system = "sys".repeat(30);
+                            let budget = Budget::plan(&settings, &system, &question);
+                            let (context, with) = assemble_with(&hits, Some(&pack), budget.context);
+                            let case = format!("{pack_chars} {hit_chars} {c} {turns} {max:?}");
+                            if !with {
+                                assert_eq!(context, assemble_limited(&hits, budget.context), "{case}");
+                                continue;
+                            }
+                            packed += 1;
+                            let cost = budget.context.cost(&context.text);
+                            assert!(cost <= budget.context.amount(), "{case}: {cost} of {:?}", budget.context);
+                            assert!(context.text.contains("# Context Pack"), "{case}");
+                            assert!(context.sources.iter().any(|s| s.path == "src/a.rs"), "{case}");
+                            if let Some(max) = max {
+                                let history = history_messages(&question.history, budget.history);
+                                let usage = budget.usage_of(&system, &history, &question.prompt, &context.text);
+                                assert!(usage.total() <= max, "{case}: {} of {max}", usage.total());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(packed > 200, "most cases have room for a pack: {packed}");
     }
 
     #[test]

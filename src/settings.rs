@@ -69,6 +69,10 @@ pub struct AgentSettings {
     pub orchestration: OrchestrationSettings,
     /// Named runs (`agent:run`).
     pub agents: AgentsSettings,
+    /// Not a setting: whether this brok answers `index:pack`, told to the agent
+    /// when it starts.
+    #[serde(skip)]
+    pub packs_offered: bool,
 }
 
 /// Named runs working at once unless `agents.max_concurrent` says otherwise.
@@ -106,6 +110,7 @@ impl Default for AgentSettings {
             system_prompt: None,
             orchestration: OrchestrationSettings::default(),
             agents: AgentsSettings::default(),
+            packs_offered: false,
         }
     }
 }
@@ -266,6 +271,9 @@ pub struct ContextSettings {
     /// their tests) a little higher, so a question during development sees
     /// your work in progress first.
     pub prefer_modified: bool,
+    /// Ask brok for a Context Pack of the question and give it up to half of
+    /// the context budget (needs a brok that offers it).
+    pub pack: bool,
 }
 
 impl Default for ContextSettings {
@@ -277,6 +285,7 @@ impl Default for ContextSettings {
             deduplicate: true,
             adaptive_retrieval: true,
             prefer_modified: true,
+            pack: true,
         }
     }
 }

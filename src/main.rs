@@ -13,6 +13,9 @@ mod context;
 mod guardrails;
 mod llm;
 mod orchestrate;
+mod pack;
+#[cfg(test)]
+mod pack_tests;
 mod queue;
 mod review;
 mod runs;
@@ -87,7 +90,9 @@ async fn run() -> anyhow::Result<()> {
     let (client, mut inbox) =
         BrokClient::connect_from_env(NAME, env!("CARGO_PKG_VERSION")).await.context("cannot join the brok bus")?;
     let context = client.context().clone();
-    let settings = Arc::new(AgentSettings::from_value(&context.settings)?);
+    let mut settings = AgentSettings::from_value(&context.settings)?;
+    settings.packs_offered = offers_packs(std::env::var(brok_sdk::env::REQUESTS).ok().as_deref());
+    let settings = Arc::new(settings);
     let members = settings.search_members && !context.members.is_empty();
     if members {
         tracing::info!(members = context.members.len(), "answers also draw on the Meta Workspace members");
@@ -218,6 +223,12 @@ async fn run() -> anyhow::Result<()> {
     forwarder.abort();
     member_tracking.iter().for_each(tokio::task::JoinHandle::abort);
     Ok(())
+}
+
+/// Whether the runtime's list of optional requests ([`brok_sdk::env::REQUESTS`])
+/// has Context Packs. An older brok sets none.
+fn offers_packs(requests: Option<&str>) -> bool {
+    requests.is_some_and(|list| list.split(';').any(|topic| topic == topics::INDEX_PACK))
 }
 
 /// Answers one `agent:run` command. `answer` builds the work of a new run
@@ -469,10 +480,18 @@ mod tests {
     }
 
     #[test]
+    fn packs_are_asked_for_only_when_brok_offers_them() {
+        assert!(offers_packs(Some("index:pack")) && offers_packs(Some("a:b;index:pack")));
+        assert!(!offers_packs(None) && !offers_packs(Some("")) && !offers_packs(Some("index:packs")));
+    }
+
+    #[test]
     fn shard_manifest_is_valid() {
         let manifest = ShardManifest::from_json(super::MANIFEST).unwrap();
         assert_eq!(manifest.name, super::NAME);
         assert_eq!(manifest.version.to_string(), env!("CARGO_PKG_VERSION"));
         assert!(manifest.permissions.process.iter().any(|p| p == "git"));
+        let pack = Topic::new(topics::INDEX_PACK).unwrap();
+        assert!(manifest.publishes_to.iter().any(|pattern| pattern.matches(&pack)));
     }
 }

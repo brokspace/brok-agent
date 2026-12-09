@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-09
+
+### Added
+
+- Answers use a [Context Pack](README.md#context-packs) of the question: the decisions, constraints, risks, conventions, code and recent commits brok finds for it, with their marks, so stale or superseded knowledge is never shown as current. It takes up to half of the context budget, the search results keep the rest, and its files are listed in the sources of the answer. It needs a brok that offers Context Packs over the bus; with an older one, without an index or with an empty pack, questions are answered as before and the log, the run's `pack` step and `AskDone.pack` say why. Turn it off with `context.pack: false` ([#115](https://github.com/brokspace/brok-agent/issues/115)).
+- **New manifest permission:** the agent now publishes `index:pack`. The agent that comes with brok is approved with it; installing a new version from git or a folder shows the permission before you approve ([#115](https://github.com/brokspace/brok-agent/issues/115)).
+
+### Security
+
+- The pre-indexation review never sends a file that holds credentials (`.env*`, `*.pem`, `*.key`, SSH keys, `.npmrc`, `credentials.json` and similar) to the model, whatever `review.include` says (GHSA-9gxf-8q2w-9xr7).
+- The agent takes the answer to `index:search` only from `brok-index`, as it already did for `index:pack` (GHSA-49rv-776m-mh86).
+
 ## [0.11.2] - 2026-12-08
 
 ### Security
