@@ -33,6 +33,37 @@ pub fn validate_prompt(prompt: &str) -> Result<(), PromptError> {
     Ok(())
 }
 
+/// Whether the workspace relative `path` names a file that holds credentials:
+/// environment files, private keys, key stores and the credential files of
+/// common tools. Such a file is never sent to a model, whatever
+/// `review.include` says. The list is brok's own (`is_credential_file` in
+/// `brok-core`, which keeps these out of the index), so that the same files stay
+/// out of both.
+pub fn is_credential_file(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_ascii_lowercase();
+    // Placeholders, committed on purpose to show which variables exist.
+    if [".env.example", ".env.sample", ".env.template"].contains(&name.as_str()) {
+        return false;
+    }
+    let extension = name.rsplit_once('.').map(|(_, extension)| extension);
+    name == ".env"
+        || name.starts_with(".env.")
+        || matches!(extension, Some("pem" | "key" | "p12" | "pfx" | "jks" | "keystore" | "kdbx" | "asc" | "gpg"))
+        || ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"].iter().any(|key| name.starts_with(key))
+        || [
+            ".npmrc",
+            ".netrc",
+            ".pypirc",
+            ".git-credentials",
+            "credentials",
+            "credentials.json",
+            "secrets.json",
+            "secrets.yml",
+            "secrets.yaml",
+        ]
+        .contains(&name.as_str())
+}
+
 /// Patterns whose whole match is a secret.
 static SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
@@ -92,6 +123,26 @@ mod tests {
         assert_eq!(validate_prompt("  \n"), Err(PromptError::Empty));
         assert!(validate_prompt("how does the bus route replies?").is_ok());
         assert_eq!(validate_prompt(&"x".repeat(MAX_PROMPT_CHARS + 1)), Err(PromptError::TooLong(16_001)));
+    }
+
+    #[test]
+    fn credential_files_are_known_by_name() {
+        for path in [
+            ".env",
+            "app/.env.production",
+            "keys/server.PEM",
+            "deploy\\id_ed25519",
+            "id_rsa.pub",
+            ".npmrc",
+            "cfg/credentials.json",
+            "secrets.yaml",
+            "a/b/store.jks",
+        ] {
+            assert!(is_credential_file(path), "{path}");
+        }
+        for path in [".env.example", "docs/.env.template", "src/main.rs", "environment.rs", "keys.rs", "README.md"] {
+            assert!(!is_credential_file(path), "{path}");
+        }
     }
 
     #[test]
