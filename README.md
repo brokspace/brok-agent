@@ -267,8 +267,8 @@ it from local files and git; no model is called for it.
 | subscribes | `agent:ask` | `AskRequest { prompt, provider?, context_chunks? }` |
 | replies | `agent:ask.chunk` | `AskChunk { text }`, streamed |
 | replies | `agent:ask.done` / `agent:ask.error` | `AskDone { provider, model, sources, pack? }` / `AskFailed { message }` |
-| requests | `index:search` | `SearchRequest` → `SearchResults`, answered by the core |
-| requests | `index:pack` | `PackRequest` → `PackReply` ([Context Packs](#context-packs)), answered by the core |
+| requests | `index:search` | `SearchRequest` → `SearchResults`, answered by the core (a reply from any source other than `brok-index` is ignored) |
+| requests | `index:pack` | `PackRequest` → `PackReply` ([Context Packs](#context-packs)), answered by the core (same rule) |
 
 Payload types are defined in [`brok-sdk`](https://github.com/brokspace/brok-sdk).
 

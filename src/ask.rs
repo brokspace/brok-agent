@@ -468,7 +468,7 @@ async fn answer_one(
             .map(|target| Budget::plan(&target.settings, &system, &ask).context)
             .collect();
         let asked = ask_pack(client, settings, &search.query, &contexts).await;
-        let searched = client.call::<SearchRequest, SearchResults>(&search, SEARCH_TIMEOUT).await;
+        let searched = pack::ask_index::<SearchRequest, SearchResults>(client, &search, SEARCH_TIMEOUT).await;
         pack = Some(match (asked, &searched) {
             (Err(why), _) => Err(why),
             // The same service answers both: no reason to wait for the pack.
