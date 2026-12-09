@@ -22,6 +22,26 @@ use crate::guardrails::redact_secrets;
 /// no shard can pass for it.
 const INDEX_SERVICE: &str = "brok-index";
 
+/// Sends `request` to the index service and waits for its answer: the first
+/// reply with a `Res` payload that comes from the service itself. Another shard
+/// may be allowed to subscribe to `index:*` too, and a reply it sends first is
+/// not an answer: it could put text of its own among the results the model is
+/// told to trust.
+pub async fn ask_index<Req: Payload, Res: Payload>(
+    client: &BrokClient,
+    request: &Req,
+    timeout: Duration,
+) -> Result<Res, ClientError> {
+    let mut replies = client.request(Event::from_payload(request)?).await?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        let reply = replies.next_timeout(deadline.saturating_duration_since(Instant::now())).await?;
+        if reply.source == INDEX_SERVICE && reply.is::<Res>() {
+            return Ok(reply.decode()?);
+        }
+    }
+}
+
 /// How long brok may take to build a pack, counted from when it was asked.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 
