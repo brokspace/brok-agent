@@ -594,7 +594,7 @@ pub(crate) mod tests {
         assert!(matches!(check(Scope { repositories: vec![relative], ..ok.clone() }), Err(Refusal::InvalidScope(_))));
         let missing = Repository { id: "a".into(), path: dir.path().join("nope") };
         assert!(matches!(check(Scope { repositories: vec![missing], ..ok.clone() }), Err(Refusal::InvalidScope(_))));
-        let root = Repository { id: "a".into(), path: "/".into() };
+        let root = Repository { id: "a".into(), path: dir.path().ancestors().last().unwrap().to_path_buf() };
         assert!(
             matches!(check(Scope { repositories: vec![root], ..ok.clone() }), Err(Refusal::InvalidScope(m)) if m.contains("root"))
         );
