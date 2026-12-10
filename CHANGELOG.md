@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Changed
+
+- The pull request template asks for `Closes #<issue-number>` and for an approved issue (`ready-for-agent`, `ready-for-human`, `help wanted` or `good first issue`) within [SCOPE.md](https://github.com/brokspace/brok/blob/main/SCOPE.md); see [Pull requests start with an issue](https://github.com/brokspace/.github/blob/main/CONTRIBUTING.md#pull-requests-start-with-an-issue).
+
 ### Added
 
 - The contract for agent-execution providers (`src/agent_exec/`, not wired, so nothing changes and nothing runs): a capability-based `AgentProvider` (detect the installed agent and its version, modes, tool classes, structured output, session resume, token reporting) that only runs under a policy envelope the caller must pass (level mapped to approvals, one Meta Workspace with named repositories, allowed tools, time, output and token budget, secrets never forwarded), a normalized event and result model that never reports success the provider did not confirm, a `ToolConnector` slot with an empty registry for connector-type shards (MCP, [brok#87](https://github.com/brokspace/brok/issues/87)), read-only adapters for Claude Code and Codex and a generic declared-command provider, all off unless declared and enabled. Tested with fake programs only. See [the decision record](docs/adr/0001-agent-execution-providers.md) ([#28](https://github.com/brokspace/brok-agent/issues/28)).
