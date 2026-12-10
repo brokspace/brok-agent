@@ -9,6 +9,7 @@
 
 mod ask;
 mod cli;
+mod compaction;
 mod context;
 mod guardrails;
 mod llm;

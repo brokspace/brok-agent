@@ -44,3 +44,22 @@ What it shows:
 
 It measures what is sent, not answer quality: no model is involved, and real conversations differ.
 
+## Conversation compaction
+
+`cargo test compaction_benchmark -- --nocapture` compacts synthetic development conversations (a goal, a decision, then numbered steps) with the default settings and a fake summarizer whose summary is about 50 tokens; no model, no network. A real summary takes up to `summary_max_tokens` (500 by default), which lowers the saving a little. "12 turns" is what `brok chat` sends at most; "20 turns" is a client that sends more.
+
+| history | answer length (characters) | tokens before | tokens after | saved |
+|---|---:|---:|---:|---:|
+| 12 turns | 900 | 2,005 | not compacted (the summary would not save 800 tokens) | 0% |
+| 12 turns | 2,400 | 5,005 | 2,549 | 49% |
+| 12 turns | 6,000 | 12,205 | 6,149 | 49% |
+| 20 turns | 900 | 3,334 | 1,050 | 68% |
+| 20 turns | 2,400 | 8,334 | 2,550 | 69% |
+| 20 turns | 6,000 | 20,334 | 6,150 | 69% |
+
+What it shows:
+
+- Below `threshold_tokens`, or when the older turns are too small to pay for a summary, nothing is sent or changed.
+- The figures compare the history the agent receives with the summary plus the newest 6 turns, before the history limits of the token budget apply. The first compaction of a conversation costs one extra call (about the tokens of the older turns in, at most `summary_max_tokens` out); later questions reuse the summary, or update it with the turns that followed.
+- It measures tokens, not answer quality. The tests check what the summarizer is sent (older turns only, secrets redacted, bounded) and that every failure leaves the history as it was.
+

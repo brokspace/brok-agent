@@ -90,6 +90,13 @@ shards:
 | `context.adaptive_retrieval` | `true` | With a token budget, fetch twice the chunks and keep the best that fit. |
 | `context.prefer_modified` | `true` | With adaptive retrieval, rank chunks of the files you are changing (uncommitted) and their tests a little higher. A boost, not a jump: a clearly better hit elsewhere still wins. |
 | `context.pack` | `true` | Add a [Context Pack](#context-packs) of the question to the context, when brok offers it. |
+| `context.compaction.enabled` | `false` | Summarize the older turns of a long conversation ([below](#conversation-compaction)). Off: nothing changes. |
+| `context.compaction.threshold_tokens` | `2000` | Estimated tokens the history must reach before compaction is considered. |
+| `context.compaction.keep_recent_turns` | `6` | Newest turns always sent as they are (at least 2). |
+| `context.compaction.summary_max_tokens` | `500` | Tokens the summary may take (`max_tokens` of the call). |
+| `context.compaction.min_savings_tokens` | `800` | Estimated tokens the summary must save for the call to be made. |
+| `context.compaction.timeout_secs` | `45` | Seconds the summarizing call may take. |
+| `context.compaction.provider` | unset | Provider (key of `llm.providers`) that summarizes; the one that answers the question when unset. |
 | `system_prompt` | built in | Replaces the default system prompt. |
 | `review.enabled` | `false` | Turns the pre-indexation review on. When `brok.yml` of a repository turns it on, newer brok versions keep it off until you approve it with `brok trust`. |
 | `review.include` / `review.exclude` | `["src/api/**"]` / `["**/*.md"]` | Globs relative to the workspace root (`*` does not cross `/`). A file that holds credentials (`.env*` except `.env.example`, `.env.sample` and `.env.template`; `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `*.kdbx`, `*.asc`, `*.gpg`; `id_rsa`, `id_dsa`, `id_ecdsa` and `id_ed25519` files; `.npmrc`, `.netrc`, `.pypirc`, `.git-credentials`, `credentials`, `credentials.json`, `secrets.json`, `secrets.yml`, `secrets.yaml`) is never reviewed, whatever `include` says. |
@@ -230,6 +237,49 @@ shards:
         max_input_tokens: 6000
         reserved_output_tokens: 1500
         max_history_tokens: 1200
+```
+
+### Conversation compaction
+
+Long development conversations pile up turns that no longer matter, and truncating them silently loses decisions.
+With `context.compaction.enabled: true`, once the history is estimated at `threshold_tokens`, the turns before
+the newest `keep_recent_turns` become one summary that the system prompt carries (under "Earlier conversation
+(summary)"), and the newest turns stay verbatim. The summary keeps the objective, requirements, decisions,
+constraints, files and symbols, changes made, open questions, test and validation status and remaining work. The
+model is told to use only what the conversation says and to write `none` rather than invent.
+
+- **Off by default, and a no-op below the threshold.** With `enabled: false`, or a history under
+  `threshold_tokens`, the request is built exactly as before and no extra call is made. This is separate from the
+  token budget above: the budget decides how much history fits, compaction decides what the older part is turned
+  into. Both can be on; the summary is counted with the system prompt.
+- **Only when it pays.** The summarizing call is made only if the turns it replaces cost at least
+  `min_savings_tokens` more than `summary_max_tokens`, and the summary is used only if its real size still saves
+  that much. The call has a bounded input (each turn is cut at 4,000 characters, the transcript at 40,000, newest
+  turns first), a bounded output (`summary_max_tokens`) and a timeout.
+- **A failure changes nothing.** An unreachable model, a timeout, an empty or far too long summary: the history
+  is sent as received, and the log says why (`cannot compact the history`, no text).
+- **Secrets are redacted** from the conversation before it is sent to be summarized, and from the summary.
+  The summary goes to the provider that answers the question (it would receive the history anyway), or to
+  `context.compaction.provider` when you name one, for example a local model.
+- **Session state, not memory.** The client owns the conversation (`brok chat` sends the last turns with each
+  question). The summaries live in this process only, a handful at a time, never written to disk and never given
+  to Brokspace memories. A later question of the same conversation reuses the summary, or updates it with the
+  turns that followed, instead of asking again. Starting a new conversation (an empty history) starts over, and
+  after a restart of the agent the summary is rebuilt from the history the client sends.
+- **Measured, not assumed.** Each compaction logs the estimated tokens before and after, the turns summarized
+  and whether a model was asked (counts only). `cargo test compaction_benchmark -- --nocapture` prints the
+  reduction on synthetic development conversations ([docs/benchmarks.md](docs/benchmarks.md#conversation-compaction)).
+  The tests use a fake summarizer and a local fake server: no network.
+
+```yaml
+shards:
+  brok-agent:
+    settings:
+      context:
+        compaction:
+          enabled: true
+          threshold_tokens: 2000
+          provider: local   # optional
 ```
 
 ## Context Packs
