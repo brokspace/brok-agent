@@ -17,6 +17,7 @@ mod orchestrate;
 mod pack;
 #[cfg(test)]
 mod pack_tests;
+mod provider;
 mod queue;
 mod review;
 mod runs;
