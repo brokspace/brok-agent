@@ -274,6 +274,46 @@ pub struct ContextSettings {
     /// Ask brok for a Context Pack of the question and give it up to half of
     /// the context budget (needs a brok that offers it).
     pub pack: bool,
+    /// Summarize the older turns of a long conversation (off by default).
+    pub compaction: CompactionSettings,
+}
+
+/// Compaction of a long conversation history: the turns before the newest
+/// ones become a summary in the system prompt. Off by default; when on,
+/// nothing changes until the history reaches `threshold_tokens`, and a summary
+/// that cannot be had leaves the history as it is.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct CompactionSettings {
+    /// Turns compaction on.
+    pub enabled: bool,
+    /// Estimated tokens the history must reach before it is considered.
+    pub threshold_tokens: usize,
+    /// Newest turns always sent as they are (at least 2).
+    pub keep_recent_turns: usize,
+    /// Tokens the summary may take (sent as `max_tokens` of the call).
+    pub summary_max_tokens: u32,
+    /// Estimated tokens the summary must save for the call to be made.
+    pub min_savings_tokens: usize,
+    /// Seconds the summarizing call may take.
+    pub timeout_secs: u64,
+    /// The provider that summarizes (a key of `llm.providers`); the one that
+    /// answers the question when unset.
+    pub provider: Option<String>,
+}
+
+impl Default for CompactionSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            threshold_tokens: 2000,
+            keep_recent_turns: 6,
+            summary_max_tokens: 500,
+            min_savings_tokens: 800,
+            timeout_secs: 45,
+            provider: None,
+        }
+    }
 }
 
 impl Default for ContextSettings {
@@ -286,6 +326,7 @@ impl Default for ContextSettings {
             adaptive_retrieval: true,
             prefer_modified: true,
             pack: true,
+            compaction: CompactionSettings::default(),
         }
     }
 }

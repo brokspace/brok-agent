@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+
+- Conversation compaction, off by default: with `context.compaction.enabled: true`, a history estimated at `context.compaction.threshold_tokens` or more has its older turns replaced by a summary (objective, requirements, decisions, constraints, files and symbols, changes, open questions, test status, remaining work) in the system prompt, while the newest `keep_recent_turns` stay verbatim. The summarizing call is bounded, made only when the estimated savings justify it, redacted of secrets first, and reused for the next questions of the conversation; when it fails the history is sent as it was. Below the threshold, or with the setting off, requests are unchanged. Summaries live in memory only, apart from Brokspace memories. See [Conversation compaction](README.md#conversation-compaction) ([#24](https://github.com/brokspace/brok-agent/issues/24)).
+
 ## [0.12.0] - 2026-12-09
 
 ### Added
