@@ -407,6 +407,28 @@ the level, and runs no tools.
 them, as with every topic on the bus. The last 50 ended runs stay in the list; runs live in memory and
 end with the agent.
 
+## Agent-execution providers (contract only)
+
+`src/agent_exec/` is the contract for asking an installed coding agent (Claude Code, Codex, or a program you
+declare) to do one bounded task inside named repositories
+([#28](https://github.com/brokspace/brok-agent/issues/28), [decision record](docs/adr/0001-agent-execution-providers.md)).
+It is **not wired**: no setting turns it on, no event starts it, and questions, runs and reviews behave exactly
+as before. It is the part `/work` ([brok#77](https://github.com/brokspace/brok/issues/77)) will call.
+
+- A run needs a policy envelope: level (default, guided, copilot, autonomous), mode (only `read-only` is offered
+  by the adapters), repositories of one Meta Workspace, allowed tool classes, a time, output and optional token
+  budget, and the approvals already given. A level never grants a permission; writes, commands, network and
+  connector tools need an approval, and a destructive action is never approved in advance.
+- A request the agent cannot honour is refused, not changed. Codex only gets told which repositories to use, so
+  a policy must accept an advisory scope by name.
+- The result says what the agent confirmed: `completed`, `unconfirmed` (it exited without saying it finished),
+  `needs_approval`, `failed`, `timed_out`, `cancelled` or `unavailable`. It keeps a bounded summary and counts,
+  not the transcript.
+- The agent starts in an empty folder with a cleared environment: only the variable **names** you declare are
+  passed, never repository settings.
+- Tools from connector-type shards (MCP integrations, [brok#87](https://github.com/brokspace/brok/issues/87))
+  have a slot (`ToolConnector`, an empty registry); no adapter takes them yet.
+
 ## Guardrails
 
 - Prompts must be non-empty and at most 16 000 characters.
@@ -429,6 +451,7 @@ then this one shows the patterns of a larger shard:
 | Publish your own events | `src/review.rs`, `src/tracker.rs` |
 | Use the user's LLM providers without handling keys in files | `src/llm.rs` |
 | Remove secrets before anything leaves the machine | `src/guardrails.rs` |
+| Run an external agent under a policy envelope, with fake programs in tests | `src/agent_exec/` |
 | Keep the manifest and the code in agreement | the manifest test in `src/main.rs` |
 
 ## Development

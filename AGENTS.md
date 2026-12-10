@@ -19,6 +19,7 @@ src/
   ask.rs         RAG answers: search via the index service, context assembly, streaming replies
   orchestrate/   routing by role, bounded model workflows, and the optional task classifier (feature `onnx`); never runs tools
   llm.rs         OpenAI-compatible chat completions client with an incremental SSE parser
+  agent_exec/    contract for agent-execution providers and tool connectors (not wired; docs/adr/0001)
   guardrails.rs  prompt validation and secret redaction (applied before context leaves the machine)
 shard.json       the manifest; compiled into the binary and parsed in a unit test
 ```

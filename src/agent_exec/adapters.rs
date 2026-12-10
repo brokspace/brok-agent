@@ -1,0 +1,890 @@
+//! Adapters: Claude Code and Codex in their documented read-only,
+//! non-interactive, structured modes, and a generic provider driven by a
+//! declared command template. All of them are subprocess providers sharing one
+//! [`CliProvider`]; what differs is the [`Dialect`]: the command line they
+//! build and the parser of their output.
+//!
+//! Where each flag comes from (checked on 2026-12-10 against `claude 2.1.337`
+//! and `codex-cli 0.169.0`, and the vendors' non-interactive docs; no agent was
+//! run):
+//!
+//! - Claude Code: `-p`, `--output-format stream-json` (with `--verbose`),
+//!   `--tools`, `--permission-mode dontAsk`, `--permission-prompts none`,
+//!   `--setting-sources`, `--strict-mcp-config`, `--add-dir`,
+//!   `--disable-slash-commands`, `--no-session-persistence`, `--resume`,
+//!   `--model`. The `result` message has `result`, `is_error`, `subtype`,
+//!   `session_id`, `total_cost_usd`, `usage` and `permission_denials`.
+//! - Codex: `exec --json`, `--sandbox read-only`, `--ephemeral`,
+//!   `--ignore-user-config`, `--ignore-rules`, `--skip-git-repo-check`, `-c`,
+//!   `--model`, prompt on stdin with `-`. JSONL events: `thread.started`,
+//!   `item.started`, `item.completed`, `turn.completed` with `usage`; the
+//!   vendor does not document `turn.failed`, `error` or most item fields, so
+//!   those are read defensively and never decide success alone.
+//!
+//! Both are read-only in this release: their `plan` and `edit` modes are not
+//! offered, and a request for them is refused.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use futures_util::future::BoxFuture;
+use serde_json::Value;
+
+use super::event::{Event, Outcome, Recorder, Usage};
+use super::policy::{Authorized, Gate};
+use super::runner::{self, Invocation};
+use super::{
+    AgentProvider, Availability, CONTRACT_VERSION, Cancel, Capabilities, Mode, ScopeSupport, Sink, TaskResult,
+    ToolClass,
+};
+use crate::agent_exec::event::End;
+
+/// A version of a program, `major.minor.patch`.
+pub type Version = (u32, u32, u32);
+
+/// The first `x.y.z` in `text` (`2.1.337 (Claude Code)`, `codex-cli 0.169.0`).
+pub fn parse_version(text: &str) -> Option<Version> {
+    text.split(|c: char| c.is_whitespace() || c == '(' || c == ')' || c == ',').find_map(|word| {
+        let mut parts = word.trim_start_matches('v').split('.');
+        let version = (
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+            parts.next()?.split(['-', '+']).next()?.parse().ok()?,
+        );
+        Some(version)
+    })
+}
+
+/// Reads the output of an agent, line by line, into events.
+pub(super) trait LineParser: Send {
+    fn line(&mut self, line: &str) -> Vec<Event>;
+
+    /// Events at the end of the output.
+    fn end(&mut self) -> Vec<Event> {
+        Vec::new()
+    }
+}
+
+/// How one kind of agent is started and read.
+pub(super) trait Dialect: Send + Sync {
+    /// Arguments for the task. The prompt is never one of them: it goes to stdin.
+    fn args(&self, authorized: &Authorized) -> Vec<OsString>;
+
+    fn parser(&self) -> Box<dyn LineParser>;
+
+    /// A clean exit alone confirms the task (the program prints plain text).
+    fn exit_confirms(&self) -> bool {
+        false
+    }
+
+    fn env_set(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+}
+
+/// A provider that runs a program.
+pub struct CliProvider {
+    id: String,
+    name: String,
+    program: PathBuf,
+    version_args: Vec<OsString>,
+    /// The oldest version the flags were checked against.
+    minimum: Option<Version>,
+    allow_untested_version: bool,
+    capabilities: Capabilities,
+    dialect: Box<dyn Dialect>,
+    env_pass: Vec<String>,
+    /// The folder the agent runs in; `None`: an empty one in the user's cache.
+    folder: Option<PathBuf>,
+}
+
+impl CliProvider {
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+
+    /// Where the agent runs: an empty folder of the user's, never a repository
+    /// (a repository's own settings could start commands as the user; see
+    /// GHSA-86m2-wmrp-w75g). The repositories are reached through the scope.
+    fn run_folder(&self) -> Result<PathBuf, String> {
+        let folder = match &self.folder {
+            Some(folder) => folder.clone(),
+            None => crate::cli::run_folder().ok_or("no cache folder to run the agent in: set HOME")?.join("exec"),
+        };
+        std::fs::create_dir_all(&folder).map_err(|e| format!("cannot prepare {}: {e}", folder.display()))?;
+        let root = crate::cli::canonical(&crate::cli::workspace());
+        let holds_home =
+            std::env::var_os("HOME").is_some_and(|home| crate::cli::canonical(Path::new(&home)).starts_with(&root));
+        if crate::cli::canonical(&folder).starts_with(&root) && !holds_home {
+            return Err(format!("{} is inside the workspace: the agent must run outside it", folder.display()));
+        }
+        Ok(folder)
+    }
+
+    fn check_program(&self, authorized: &Authorized) -> Result<(), String> {
+        let program = crate::cli::canonical(&self.program);
+        if !program.is_file() {
+            return Err(format!("{} is not a file", self.program.display()));
+        }
+        if authorized.repositories().iter().any(|repository| program.starts_with(&repository.path)) {
+            return Err(format!(
+                "{} is inside a repository of the scope: only an agent installed outside it is run",
+                self.program.display()
+            ));
+        }
+        Ok(())
+    }
+
+    fn invocation(&self, authorized: &Authorized, folder: PathBuf) -> Invocation {
+        Invocation {
+            program: self.program.clone(),
+            args: self.dialect.args(authorized),
+            cwd: folder,
+            env_pass: self.env_pass.clone(),
+            env_set: self.dialect.env_set(),
+            stdin: Some(authorized.prompt()),
+        }
+    }
+}
+
+impl AgentProvider for CliProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn detect(&self) -> BoxFuture<'_, Availability> {
+        Box::pin(async move {
+            if !crate::cli::canonical(&self.program).is_file() {
+                return Availability::Unavailable(format!("{} is not an installed program", self.program.display()));
+            }
+            let capabilities = self.capabilities.clone();
+            if self.version_args.is_empty() {
+                return Availability::Available { version: "unknown".into(), capabilities };
+            }
+            let folder = match self.run_folder() {
+                Ok(folder) => folder,
+                Err(why) => return Availability::Unavailable(why),
+            };
+            let invocation = Invocation {
+                program: self.program.clone(),
+                args: self.version_args.clone(),
+                cwd: folder,
+                env_pass: Vec::new(),
+                env_set: Vec::new(),
+                stdin: None,
+            };
+            let text = match runner::capture(&invocation).await {
+                Ok(text) => text,
+                Err(why) => {
+                    return Availability::Unavailable(format!("{} did not report its version: {why}", self.name));
+                }
+            };
+            let Some(version) = parse_version(&text) else {
+                return Availability::Unsupported {
+                    version: "unknown".into(),
+                    reason: format!("{} printed no version number, so its flags cannot be matched", self.name),
+                };
+            };
+            let shown = format!("{}.{}.{}", version.0, version.1, version.2);
+            match self.minimum {
+                Some(minimum) if version < minimum && !self.allow_untested_version => Availability::Unsupported {
+                    reason: format!(
+                        "{} {shown} is older than {}.{}.{}, the oldest version this adapter was checked against \
+                         (set `allow_untested_version` to try it anyway)",
+                        self.name, minimum.0, minimum.1, minimum.2
+                    ),
+                    version: shown,
+                },
+                _ => Availability::Available { version: shown, capabilities },
+            }
+        })
+    }
+
+    fn run<'a>(&'a self, authorized: &'a Authorized, events: Sink<'a>, cancel: Cancel) -> BoxFuture<'a, TaskResult> {
+        Box::pin(async move {
+            let recorder = Recorder::new(authorized);
+            if authorized.provider() != self.id {
+                let why = format!("this authorization is for `{}`, not `{}`", authorized.provider(), self.id);
+                return recorder.finish(End::Unavailable(why), false, "");
+            }
+            let folder = match self.check_program(authorized).and_then(|()| self.run_folder()) {
+                Ok(folder) => folder,
+                Err(why) => return recorder.finish(End::Unavailable(why), false, ""),
+            };
+            let invocation = self.invocation(authorized, folder);
+            let mut parser = self.dialect.parser();
+            let mut recorder = recorder;
+            let policy = authorized.policy();
+            let (end, stderr) =
+                runner::run(&invocation, policy.budget.wall, policy.budget.max_output_bytes, cancel, |line| {
+                    for event in parser.line(line) {
+                        events(recorder.push(event));
+                    }
+                })
+                .await;
+            for event in parser.end() {
+                events(recorder.push(event));
+            }
+            recorder.finish(end, self.dialect.exit_confirms(), &stderr)
+        })
+    }
+}
+
+fn capabilities(
+    tools: &[ToolClass],
+    structured: bool,
+    resume: bool,
+    tokens: bool,
+    scope: ScopeSupport,
+) -> Capabilities {
+    Capabilities {
+        contract: CONTRACT_VERSION,
+        modes: BTreeSet::from([Mode::ReadOnly]),
+        tools: tools.iter().copied().collect(),
+        structured_output: structured,
+        session_resume: resume,
+        reports_tokens: tokens,
+        scope,
+        connectors: false,
+    }
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key)?.as_str()
+}
+
+fn number(value: &Value, key: &str) -> Option<u64> {
+    value.get(key)?.as_u64()
+}
+
+fn gate_for(class: ToolClass) -> Gate {
+    match class {
+        ToolClass::Write => Gate::Write,
+        ToolClass::Web => Gate::Network,
+        ToolClass::Connector => Gate::Connector,
+        _ => Gate::Command,
+    }
+}
+
+// ---------------------------------------------------------------- Claude Code
+
+/// Oldest `claude` the flags below were checked against.
+const CLAUDE_MINIMUM: Version = (2, 1, 337);
+
+struct Claude;
+
+impl Claude {
+    fn tool_names(authorized: &Authorized) -> String {
+        let mut names = Vec::new();
+        if authorized.allows(ToolClass::Read) {
+            names.push("Read");
+        }
+        if authorized.allows(ToolClass::Search) {
+            names.extend(["Grep", "Glob"]);
+        }
+        names.join(",")
+    }
+}
+
+impl Dialect for Claude {
+    fn args(&self, authorized: &Authorized) -> Vec<OsString> {
+        let mut args: Vec<OsString> = Vec::new();
+        let mut push = |arg: &str| args.push(arg.into());
+        for arg in ["-p", "--output-format", "stream-json", "--verbose"] {
+            push(arg);
+        }
+        // The project's own settings, hooks and MCP servers never apply: the
+        // agent runs in an empty folder and reads only the user's settings.
+        for arg in [
+            "--setting-sources",
+            "user",
+            "--strict-mcp-config",
+            "--disable-slash-commands",
+            "--permission-prompts",
+            "none",
+        ] {
+            push(arg);
+        }
+        push("--permission-mode");
+        push("dontAsk");
+        if !authorized.task().keep_session && authorized.task().resume.is_none() {
+            push("--no-session-persistence");
+        }
+        for repository in authorized.repositories() {
+            args.push("--add-dir".into());
+            args.push(repository.path.clone().into_os_string());
+        }
+        args.push("--tools".into());
+        args.push(Self::tool_names(authorized).into());
+        if let Some(session) = &authorized.task().resume {
+            args.push("--resume".into());
+            args.push(session.into());
+        }
+        if let Some(model) = authorized.task().model.as_deref().filter(|m| !m.trim().is_empty() && *m != "default") {
+            // One argument, so the agent never reads the name as an option.
+            args.push(format!("--model={}", model.trim()).into());
+        }
+        args
+    }
+
+    fn parser(&self) -> Box<dyn LineParser> {
+        Box::new(ClaudeParser::default())
+    }
+
+    fn env_set(&self) -> Vec<(String, String)> {
+        // A `@path` in the prompt must not attach a file from anywhere.
+        vec![("CLAUDE_CODE_DISABLE_ATTACHMENTS".into(), "1".into())]
+    }
+}
+
+fn claude_class(tool: &str) -> ToolClass {
+    match tool {
+        "Read" => ToolClass::Read,
+        "Grep" | "Glob" => ToolClass::Search,
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => ToolClass::Write,
+        "Bash" | "BashOutput" | "KillShell" | "PowerShell" => ToolClass::Shell,
+        "WebFetch" | "WebSearch" => ToolClass::Web,
+        name if name.starts_with("mcp__") => ToolClass::Connector,
+        _ => ToolClass::Other,
+    }
+}
+
+/// The part of a tool's input that says what it acts on.
+fn tool_target(input: &Value) -> Option<String> {
+    ["file_path", "path", "pattern", "command", "url", "query"]
+        .iter()
+        .find_map(|key| text(input, key))
+        .map(str::to_owned)
+}
+
+#[derive(Default)]
+struct ClaudeParser {
+    open: BTreeMap<String, (ToolClass, String, Option<String>)>,
+}
+
+impl LineParser for ClaudeParser {
+    fn line(&mut self, line: &str) -> Vec<Event> {
+        let Ok(value) = serde_json::from_str::<Value>(line) else { return Vec::new() };
+        let mut events = Vec::new();
+        match text(&value, "type") {
+            Some("system") if text(&value, "subtype") == Some("init") => {
+                events.push(Event::Started { session: text(&value, "session_id").map(str::to_owned) });
+            }
+            Some("assistant") => {
+                for block in value.pointer("/message/content").and_then(Value::as_array).into_iter().flatten() {
+                    match text(block, "type") {
+                        Some("text") => {
+                            if let Some(text) = text(block, "text").filter(|t| !t.trim().is_empty()) {
+                                events.push(Event::Step { text: text.to_owned() });
+                            }
+                        }
+                        Some("tool_use") => {
+                            let tool = text(block, "name").unwrap_or("unknown").to_owned();
+                            let class = claude_class(&tool);
+                            let target = block.get("input").and_then(tool_target);
+                            if let Some(id) = text(block, "id") {
+                                self.open.insert(id.to_owned(), (class, tool.clone(), target.clone()));
+                            }
+                            events.push(Event::ToolCall { class, tool, target, outcome: Outcome::Started });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Some("user") => {
+                for block in value.pointer("/message/content").and_then(Value::as_array).into_iter().flatten() {
+                    if text(block, "type") != Some("tool_result") {
+                        continue;
+                    }
+                    let Some((class, tool, target)) = text(block, "tool_use_id").and_then(|id| self.open.remove(id))
+                    else {
+                        continue;
+                    };
+                    let failed = block.get("is_error").and_then(Value::as_bool) == Some(true);
+                    events.push(Event::ToolCall {
+                        class,
+                        tool,
+                        target,
+                        outcome: if failed { Outcome::Failed } else { Outcome::Done },
+                    });
+                }
+            }
+            Some("result") => {
+                let usage = value.get("usage");
+                events.push(Event::Usage(Usage {
+                    input_tokens: usage.and_then(|u| number(u, "input_tokens")),
+                    output_tokens: usage.and_then(|u| number(u, "output_tokens")),
+                    cached_input_tokens: usage.and_then(|u| number(u, "cache_read_input_tokens")),
+                    cost_usd: value.get("total_cost_usd").and_then(Value::as_f64),
+                }));
+                for denial in value.get("permission_denials").and_then(Value::as_array).into_iter().flatten() {
+                    let tool = text(denial, "tool_name").unwrap_or("unknown").to_owned();
+                    let class = claude_class(&tool);
+                    let target = denial.get("tool_input").and_then(tool_target).unwrap_or_default();
+                    events.push(Event::ApprovalNeeded {
+                        gate: gate_for(class),
+                        detail: format!("{tool} {target}").trim().to_owned(),
+                    });
+                }
+                let message = text(&value, "result").unwrap_or_default().to_owned();
+                // Success only when the provider says so in both fields.
+                if value.get("is_error").and_then(Value::as_bool) == Some(false)
+                    && text(&value, "subtype") == Some("success")
+                {
+                    events.push(Event::Completed { summary: message });
+                } else {
+                    let subtype = text(&value, "subtype").unwrap_or("error");
+                    events.push(Event::Failed {
+                        reason: if message.is_empty() { subtype.to_owned() } else { format!("{subtype}: {message}") },
+                    });
+                }
+            }
+            _ => {}
+        }
+        events
+    }
+}
+
+/// Claude Code as an agent-execution provider, read-only. `program` is the
+/// executable, outside any repository.
+pub fn claude(program: PathBuf, env_pass: Vec<String>, allow_untested_version: bool) -> CliProvider {
+    CliProvider {
+        id: "claude".into(),
+        name: "Claude Code".into(),
+        program,
+        version_args: vec!["--version".into()],
+        minimum: Some(CLAUDE_MINIMUM),
+        allow_untested_version,
+        // Its own permission system confines the tools to the folders given.
+        capabilities: capabilities(&[ToolClass::Read, ToolClass::Search], true, true, true, ScopeSupport::Enforced),
+        dialect: Box::new(Claude),
+        env_pass,
+        folder: None,
+    }
+}
+
+// ---------------------------------------------------------------------- Codex
+
+/// Oldest `codex` the flags below were checked against.
+const CODEX_MINIMUM: Version = (0, 169, 0);
+
+struct Codex;
+
+impl Dialect for Codex {
+    fn args(&self, authorized: &Authorized) -> Vec<OsString> {
+        let mut args: Vec<String> = [
+            "exec",
+            "--json",
+            "--skip-git-repo-check",
+            "--sandbox",
+            "read-only",
+            "--ephemeral",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "-c",
+            "approval_policy=never",
+            "-c",
+            "web_search=disabled",
+            "-c",
+            "features.apps=false",
+            "-c",
+            "features.plugins=false",
+            "-c",
+            "features.multi_agent=false",
+            "-c",
+            "features.goals=false",
+        ]
+        .iter()
+        .map(|a| (*a).to_owned())
+        .collect();
+        if let Some(model) = authorized.task().model.as_deref().filter(|m| !m.trim().is_empty() && *m != "default") {
+            args.push(format!("--model={}", model.trim()));
+        }
+        // Reads the prompt from stdin.
+        args.push("-".into());
+        args.into_iter().map(OsString::from).collect()
+    }
+
+    fn parser(&self) -> Box<dyn LineParser> {
+        Box::new(CodexParser::default())
+    }
+}
+
+#[derive(Default)]
+struct CodexParser {
+    last_message: Option<String>,
+}
+
+impl LineParser for CodexParser {
+    fn line(&mut self, line: &str) -> Vec<Event> {
+        let Ok(value) = serde_json::from_str::<Value>(line) else { return Vec::new() };
+        let item = value.get("item");
+        let item_type = item.and_then(|item| text(item, "type"));
+        match (text(&value, "type"), item_type) {
+            (Some("thread.started"), _) => {
+                vec![Event::Started { session: text(&value, "thread_id").map(str::to_owned) }]
+            }
+            (Some("item.completed"), Some("agent_message")) => {
+                let message = item.and_then(|item| text(item, "text")).unwrap_or_default().to_owned();
+                self.last_message = Some(message.clone());
+                vec![Event::Step { text: message }]
+            }
+            (Some(kind @ ("item.started" | "item.completed")), Some(item_type)) if item_type != "reasoning" => {
+                let item = item.expect("an item type implies an item");
+                let (class, tool, target) = match item_type {
+                    // Read-only runs read files through commands inside the
+                    // read-only sandbox, which is what keeps them from
+                    // writing; they count as reads.
+                    "command_execution" => (ToolClass::Read, "command_execution", text(item, "command")),
+                    "file_change" => (ToolClass::Write, "file_change", None),
+                    "web_search" => (ToolClass::Web, "web_search", text(item, "query")),
+                    "mcp_tool_call" => (ToolClass::Connector, "mcp_tool_call", text(item, "tool")),
+                    "plan_update" | "todo_list" => return Vec::new(),
+                    _ => (ToolClass::Other, "unknown", Some(item_type)),
+                };
+                let status = text(item, "status").unwrap_or_default();
+                let outcome = match (kind, status) {
+                    ("item.started", _) | (_, "in_progress") => Outcome::Started,
+                    (_, "declined") => Outcome::Denied,
+                    (_, "failed") => Outcome::Failed,
+                    _ => Outcome::Done,
+                };
+                let mut events =
+                    vec![Event::ToolCall { class, tool: tool.to_owned(), target: target.map(str::to_owned), outcome }];
+                if outcome == Outcome::Denied {
+                    events.push(Event::ApprovalNeeded {
+                        gate: gate_for(class),
+                        detail: target.unwrap_or(tool).to_owned(),
+                    });
+                }
+                events
+            }
+            (Some("turn.completed"), _) => {
+                let usage = value.get("usage");
+                let mut events = vec![Event::Usage(Usage {
+                    input_tokens: usage.and_then(|u| number(u, "input_tokens")),
+                    output_tokens: usage.and_then(|u| number(u, "output_tokens")),
+                    cached_input_tokens: usage.and_then(|u| number(u, "cached_input_tokens")),
+                    cost_usd: None,
+                })];
+                events.push(Event::Completed { summary: self.last_message.clone().unwrap_or_default() });
+                events
+            }
+            (Some("turn.failed" | "error"), _) => {
+                let reason = value
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .or_else(|| text(&value, "message"))
+                    .unwrap_or("the agent reported a failure");
+                // `error` is not documented and may be a warning: only a
+                // failed turn is a failure. The exit code covers the rest.
+                if text(&value, "type") == Some("turn.failed") {
+                    vec![Event::Failed { reason: reason.to_owned() }]
+                } else {
+                    vec![Event::Step { text: format!("error: {reason}") }]
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Codex as an agent-execution provider, read-only. Its read-only sandbox lets
+/// it read the whole machine, so the scope is only advisory: a policy must
+/// accept that by name.
+pub fn codex(program: PathBuf, env_pass: Vec<String>, allow_untested_version: bool) -> CliProvider {
+    CliProvider {
+        id: "codex".into(),
+        name: "Codex".into(),
+        program,
+        version_args: vec!["--version".into()],
+        minimum: Some(CODEX_MINIMUM),
+        allow_untested_version,
+        capabilities: capabilities(&[ToolClass::Read, ToolClass::Search], true, false, true, ScopeSupport::Advisory),
+        dialect: Box::new(Codex),
+        env_pass,
+        folder: None,
+    }
+}
+
+// -------------------------------------------------------- declared command
+
+/// What a declared program prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputFormat {
+    /// Plain text: the final message. Only the exit code confirms the task.
+    Text,
+    /// One JSON object per line in the `brok-agent-events` shape documented in
+    /// `docs/adr/0001-agent-execution-providers.md`.
+    Events,
+}
+
+/// A command line declared by the user, per mode, with placeholders.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Template {
+    /// Arguments that print the version (`["--version"]`); empty: none.
+    pub version_args: Vec<String>,
+    /// Arguments per mode. `{scope}` expands to the folder of each repository.
+    pub args: BTreeMap<Mode, Vec<String>>,
+    /// Added when the task names a model; holds `{model}`.
+    pub model_args: Vec<String>,
+    /// Added when the task resumes a session; holds `{session}`.
+    pub resume_args: Vec<String>,
+    pub output: OutputFormat,
+    pub tools: BTreeSet<ToolClass>,
+    pub scope: ScopeSupport,
+    pub reports_tokens: bool,
+}
+
+/// Fragments no argument of a read-only template may hold: they widen what the
+/// agent may do. A tripwire for mistakes and copied examples, not a sandbox:
+/// the real protection is that the user declared and trusted the program, and
+/// that a run needs the matching approvals.
+const WIDENING: [&str; 11] = [
+    "dangerously",
+    "bypass",
+    "yolo",
+    "skip-permissions",
+    "full-auto",
+    "danger-full-access",
+    "workspace-write",
+    "acceptedits",
+    "approve-for-me",
+    "allow-all",
+    "auto-approve",
+];
+
+const PLACEHOLDERS: [&str; 3] = ["scope", "session", "model"];
+
+impl Template {
+    /// Checks the template strictly; a template that fails never runs.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.args.is_empty() {
+            return Err("declare the arguments of at least one mode".into());
+        }
+        if self.tools.contains(&ToolClass::Other) {
+            return Err("the tool class `other` cannot be declared".into());
+        }
+        for (mode, args) in &self.args {
+            check_args(args, "scope", !mode.is_read_only(), mode.name())?;
+        }
+        check_args(&self.model_args, "model", false, "model_args")?;
+        check_args(&self.resume_args, "session", false, "resume_args")?;
+        check_args(&self.version_args, "", false, "version_args")?;
+        for (list, name, placeholder) in
+            [(&self.model_args, "model_args", "{model}"), (&self.resume_args, "resume_args", "{session}")]
+        {
+            if !list.is_empty() && !list.iter().any(|arg| arg.contains(placeholder)) {
+                return Err(format!("`{name}` must use {placeholder}"));
+            }
+        }
+        for (mode, args) in &self.args {
+            if !args.iter().any(|arg| arg.contains("{scope}")) && self.scope == ScopeSupport::Enforced {
+                return Err(format!("`{}` declares an enforced scope but never passes {{scope}}", mode.name()));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Checks one list of arguments. `allowed` is the only placeholder it may use
+/// (`""`: none). A placeholder is a whole argument or the end of `--flag=...`;
+/// the task is never an argument.
+fn check_args(args: &[String], allowed: &str, may_widen: bool, what: &str) -> Result<(), String> {
+    for arg in args {
+        if arg.is_empty() || arg.len() > 500 || arg.chars().any(char::is_control) {
+            return Err(format!("`{what}` has an empty, long or control-character argument"));
+        }
+        if !may_widen {
+            let lower = arg.to_lowercase();
+            if let Some(word) = WIDENING.iter().find(|word| lower.contains(*word)) {
+                return Err(format!("`{what}`: `{arg}` holds `{word}`, which widens what the agent may do"));
+            }
+        }
+        let mut rest = arg.as_str();
+        while let Some(start) = rest.find('{') {
+            let Some(len) = rest[start..].find('}') else {
+                return Err(format!("`{what}`: `{arg}` has an unclosed placeholder"));
+            };
+            let name = &rest[start + 1..start + len];
+            if !PLACEHOLDERS.contains(&name) {
+                return Err(format!(
+                    "`{what}`: unknown placeholder {{{name}}} (use {{scope}}, {{session}} or {{model}})"
+                ));
+            }
+            if name != allowed {
+                return Err(format!("`{what}`: {{{name}}} is not allowed here"));
+            }
+            let whole = &arg[..];
+            let placeholder = format!("{{{name}}}");
+            let flag_form = whole.starts_with('-')
+                && whole.ends_with(&format!("={placeholder}"))
+                && whole.matches('{').count() == 1;
+            if whole != placeholder && !flag_form {
+                return Err(format!("`{what}`: `{arg}` must be exactly {placeholder} or end `--flag={placeholder}`"));
+            }
+            rest = &rest[start + len + 1..];
+        }
+    }
+    Ok(())
+}
+
+struct Declared {
+    template: Template,
+}
+
+fn expand(arg: &str, placeholder: &str, values: &[OsString]) -> Vec<OsString> {
+    let marker = format!("{{{placeholder}}}");
+    if !arg.contains(&marker) {
+        return vec![arg.into()];
+    }
+    values
+        .iter()
+        .map(|value| {
+            let mut expanded = OsString::from(arg.strip_suffix(&marker).unwrap_or_default());
+            expanded.push(value);
+            expanded
+        })
+        .collect()
+}
+
+impl Dialect for Declared {
+    fn args(&self, authorized: &Authorized) -> Vec<OsString> {
+        let template = &self.template;
+        let folders: Vec<OsString> =
+            authorized.repositories().iter().map(|r| r.path.clone().into_os_string()).collect();
+        let mut args: Vec<OsString> = Vec::new();
+        for arg in template.args.get(&authorized.policy().mode).into_iter().flatten() {
+            args.extend(expand(arg, "scope", &folders));
+        }
+        if let Some(model) = authorized.task().model.as_deref().filter(|m| !m.trim().is_empty()) {
+            for arg in &template.model_args {
+                args.extend(expand(arg, "model", &[model.trim().into()]));
+            }
+        }
+        if let Some(session) = &authorized.task().resume {
+            for arg in &template.resume_args {
+                args.extend(expand(arg, "session", &[session.into()]));
+            }
+        }
+        args
+    }
+
+    fn parser(&self) -> Box<dyn LineParser> {
+        match self.template.output {
+            OutputFormat::Text => Box::new(TextParser::default()),
+            OutputFormat::Events => Box::new(EventsParser),
+        }
+    }
+
+    fn exit_confirms(&self) -> bool {
+        self.template.output == OutputFormat::Text
+    }
+}
+
+/// Plain text: everything printed is the final message.
+#[derive(Default)]
+struct TextParser {
+    text: String,
+}
+
+impl LineParser for TextParser {
+    fn line(&mut self, line: &str) -> Vec<Event> {
+        if self.text.len() < 64 * 1024 {
+            self.text.push_str(line);
+            self.text.push('\n');
+        }
+        Vec::new()
+    }
+
+    fn end(&mut self) -> Vec<Event> {
+        let text = self.text.trim();
+        if text.is_empty() { Vec::new() } else { vec![Event::Step { text: text.to_owned() }] }
+    }
+}
+
+/// The `brok-agent-events` lines.
+struct EventsParser;
+
+impl LineParser for EventsParser {
+    fn line(&mut self, line: &str) -> Vec<Event> {
+        let Ok(value) = serde_json::from_str::<Value>(line) else { return Vec::new() };
+        let owned = |key| text(&value, key).map(str::to_owned);
+        let event = match text(&value, "type") {
+            Some("started") => Event::Started { session: owned("session") },
+            Some("step") => Event::Step { text: owned("text").unwrap_or_default() },
+            Some("tool_call") => Event::ToolCall {
+                class: owned("class").and_then(|c| ToolClass::parse(&c)).unwrap_or(ToolClass::Other),
+                tool: owned("tool").unwrap_or_else(|| "unknown".into()),
+                target: owned("target"),
+                outcome: match text(&value, "outcome") {
+                    Some("started") => Outcome::Started,
+                    Some("failed") => Outcome::Failed,
+                    Some("denied") => Outcome::Denied,
+                    _ => Outcome::Done,
+                },
+            },
+            Some("approval_needed") => Event::ApprovalNeeded {
+                gate: match text(&value, "gate") {
+                    Some("write") => Gate::Write,
+                    Some("network") => Gate::Network,
+                    Some("connector") => Gate::Connector,
+                    Some("destructive") => Gate::Destructive,
+                    _ => Gate::Command,
+                },
+                detail: owned("detail").unwrap_or_default(),
+            },
+            Some("usage") => Event::Usage(Usage {
+                input_tokens: number(&value, "input_tokens"),
+                output_tokens: number(&value, "output_tokens"),
+                cached_input_tokens: number(&value, "cached_input_tokens"),
+                cost_usd: value.get("cost_usd").and_then(Value::as_f64),
+            }),
+            Some("completed") => Event::Completed { summary: owned("summary").unwrap_or_default() },
+            Some("failed") => Event::Failed { reason: owned("reason").unwrap_or_else(|| "failed".into()) },
+            _ => return Vec::new(),
+        };
+        vec![event]
+    }
+}
+
+/// A program the user declared, run with a validated template. `id` is the
+/// name it was declared under.
+pub fn command(id: &str, program: PathBuf, template: Template, env_pass: Vec<String>) -> Result<CliProvider, String> {
+    template.validate()?;
+    let capabilities = Capabilities {
+        contract: CONTRACT_VERSION,
+        modes: template.args.keys().copied().collect(),
+        tools: template.tools.clone(),
+        structured_output: template.output == OutputFormat::Events,
+        session_resume: !template.resume_args.is_empty(),
+        reports_tokens: template.reports_tokens,
+        scope: template.scope,
+        connectors: false,
+    };
+    Ok(CliProvider {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        program,
+        version_args: template.version_args.iter().map(OsString::from).collect(),
+        minimum: None,
+        allow_untested_version: false,
+        capabilities,
+        dialect: Box::new(Declared { template }),
+        env_pass,
+        folder: None,
+    })
+}
+
+#[cfg(test)]
+impl CliProvider {
+    /// Runs in `folder` instead of the cache folder, so tests leave the user's alone.
+    pub(crate) fn in_folder(mut self, folder: PathBuf) -> CliProvider {
+        self.folder = Some(folder);
+        self
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests;
