@@ -428,7 +428,7 @@ async fn answer_one(
     steps: Steps<'_>,
     collect: &mut Option<String>,
 ) -> anyhow::Result<AskDone> {
-    let ask = for_sender(ask.clone(), &request.source, llm)?;
+    let mut ask = for_sender(ask.clone(), &request.source, llm)?;
     let control = match steps {
         Steps::Ask(control) => control,
         Steps::Quiet => None,
@@ -440,7 +440,18 @@ async fn answer_one(
     let primary = Target { name: provider_name, provider, settings: tuned(settings, provider, false) };
 
     let base = settings.system_prompt.as_deref().unwrap_or(DEFAULT_SYSTEM_PROMPT);
-    let system = system_prompt(base, ask.skill.as_ref());
+    let mut system = system_prompt(base, ask.skill.as_ref());
+    // Off by default; when on, a no-op below its threshold and on any failure.
+    crate::compaction::apply(
+        crate::compaction::Store::global(),
+        &settings.context.compaction,
+        llm,
+        provider,
+        &mut ask,
+        &mut system,
+        control,
+    )
+    .await;
     if let Some(skill) = &ask.skill {
         tracing::info!(skill = %skill.name, "running skill");
     }
