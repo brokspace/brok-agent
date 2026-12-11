@@ -219,7 +219,7 @@ async fn a_pack_reaches_the_prompt_the_citations_and_the_events() {
 async fn without_a_pack_the_prompt_and_the_answer_are_unchanged() {
     // What the agent has always built from these search results.
     let context = assemble_limited(&hits(), Limit::Chars(24_000));
-    let before = user_message(PROMPT, &context.text);
+    let before = user_message(PROMPT, &context.text, false);
 
     let mut off = offered();
     off.context.pack = false;

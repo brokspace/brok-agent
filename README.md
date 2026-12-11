@@ -229,6 +229,15 @@ and output tokens, summed over the calls of a workflow) and logged as `provider 
 Streaming requests ask for them with `stream_options.include_usage`; a server that rejects that option
 is asked again without it, and an answer whose provider reports nothing has no `usage`.
 
+**When nothing is left for the context.** If the fixed parts and the history use the whole window, the budget for retrieved
+code is zero and every hit (and the Context Pack) is dropped. That is no longer silent: the agent logs a warning
+`context_dropped` with counts (`budget_tokens`, `dropped_tokens`, how many search results, whether a pack), sends the
+same as `context_dropped` in `agent:ask.done` (`reason: "window_full"`, `budget_tokens`, `dropped_tokens`, and `parts`
+with `part`, `items` and `tokens`; counts only, never text; absent when nothing was dropped, and a client that does not
+know the field ignores it), and tells the model that context was found and left out because the window is full, instead
+of that nothing matched. A named run of several Quick Skills does not carry it yet. The cure is a larger
+`context.max_input_tokens`, a shorter system prompt or skill, or a smaller `context.max_history_tokens`.
+
 ```yaml
 shards:
   brok-agent:
