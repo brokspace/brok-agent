@@ -1,11 +1,11 @@
 {
   "name": "brok-agent",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "description": "Default Brokspace system shard: git change tracking, pre-indexation review and RAG answers",
   "authors": [
     "Brokspace contributors"
   ],
-  "license": "MIT OR Apache-2.0",
+  "license": "MIT",
   "repository": "https://github.com/brokspace/brok-agent",
   "brok": ">=0.8.0, <1.0.0",
   "entrypoint": "bin/brok-agent",

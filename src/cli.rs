@@ -106,7 +106,7 @@ pub fn set_workspace(root: PathBuf) {
     let _ = WORKSPACE.set(root);
 }
 
-fn workspace() -> PathBuf {
+pub(crate) fn workspace() -> PathBuf {
     WORKSPACE.get().cloned().or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| PathBuf::from("."))
 }
 
@@ -127,13 +127,13 @@ fn cache_folder(variable: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> 
 }
 
 #[cfg(not(test))]
-fn run_folder() -> Option<PathBuf> {
+pub(crate) fn run_folder() -> Option<PathBuf> {
     cache_folder(|name| std::env::var_os(name))
 }
 
 /// Tests leave the user's cache folder alone.
 #[cfg(test)]
-fn run_folder() -> Option<PathBuf> {
+pub(crate) fn run_folder() -> Option<PathBuf> {
     static FOLDER: std::sync::LazyLock<tempfile::TempDir> = std::sync::LazyLock::new(|| tempfile::tempdir().unwrap());
     Some(FOLDER.path().to_path_buf())
 }
@@ -142,7 +142,7 @@ fn run_folder() -> Option<PathBuf> {
 /// workspace at `root`, as it does when the cache folder was moved there
 /// (`XDG_CACHE_HOME`): the repository would supply the CLI's settings again.
 /// A workspace that is the home directory holds only the user's own.
-fn prepare(folder: &Path, root: &Path) -> Result<(), LlmError> {
+pub(crate) fn prepare(folder: &Path, root: &Path) -> Result<(), LlmError> {
     let cannot = |e: std::io::Error| fail(format!("cannot prepare {}: {e}", folder.display()));
     std::fs::create_dir_all(folder).map_err(cannot)?;
     let holds_home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
@@ -284,7 +284,7 @@ fn executable_names(command: &str) -> Vec<String> {
     }
 }
 
-fn on_path(command: &str) -> Option<PathBuf> {
+pub(crate) fn on_path(command: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     let names = executable_names(command);
     std::env::split_paths(&path).find_map(|dir| names.iter().map(|name| dir.join(name)).find(|p| p.is_file()))
@@ -319,7 +319,7 @@ pub fn executable(provider: &LlmProvider) -> Result<PathBuf, LlmError> {
     })
 }
 
-fn canonical(path: &Path) -> PathBuf {
+pub(crate) fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
@@ -595,7 +595,7 @@ fn looks_like_login(stderr: &str) -> bool {
 
 /// Stops the CLI and the processes it started (its process group on Unix,
 /// its process tree on Windows).
-async fn kill_tree(child: &mut Child) {
+pub(crate) async fn kill_tree(child: &mut Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
         let _ = Command::new("kill")

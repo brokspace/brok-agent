@@ -14,7 +14,10 @@ use anyhow::Context;
 use brok_sdk::prelude::*;
 use futures_util::{Stream, StreamExt};
 
-use crate::context::{Limit, MESSAGE_OVERHEAD_TOKENS, TokenUsage, deduplicate, estimate_tokens, prefer_modified};
+use crate::context::{
+    AnswerDone, ContextDropped, Limit, MESSAGE_OVERHEAD_TOKENS, TokenUsage, deduplicate, estimate_tokens,
+    prefer_modified,
+};
 use crate::guardrails::{redact_secrets, validate_prompt};
 use crate::llm::{LlmClient, LlmError, Message, Meter, explain};
 use crate::orchestrate::classifier::Service;
@@ -133,11 +136,19 @@ pub fn assemble_with(hits: &[SearchHit], pack: Option<&ContextPack>, limit: Limi
 }
 
 /// The user message combining question and context.
-pub fn user_message(prompt: &str, context: &str) -> String {
-    if context.is_empty() {
-        format!("No indexed workspace context matched this question.\n\n## Question\n{prompt}")
-    } else {
+///
+/// When context was found and left out because the window was full (`dropped`), it says so: the model must not be
+/// told that nothing matched.
+pub fn user_message(prompt: &str, context: &str, dropped: bool) -> String {
+    if !context.is_empty() {
         format!("## Workspace context\n\n{context}## Question\n{prompt}")
+    } else if dropped {
+        format!(
+            "Workspace context was found for this question but left out because the prompt window is full. Say that \
+             you could not look at the code, and do not guess about it.\n\n## Question\n{prompt}"
+        )
+    } else {
+        format!("No indexed workspace context matched this question.\n\n## Question\n{prompt}")
     }
 }
 
@@ -225,7 +236,7 @@ pub async fn handle_sequence(
                     .await;
                     let text = text.unwrap_or_default();
                     match answered {
-                        Ok(done) => anyhow::Ok((done, text)),
+                        Ok(answered) => anyhow::Ok((answered.done, text)),
                         Err(e) => {
                             // Mark a section cut short so readers do not take it as complete.
                             if !text.trim().is_empty() {
@@ -241,10 +252,17 @@ pub async fn handle_sequence(
             }
         })
         .await
+        .map(|done| Answered { done, dropped: None })
         .map_err(anyhow::Error::msg)
     }
     .await;
     conclude(&client, &request, Some(&control), outcome).await;
+}
+
+/// A finished answer: the protocol's `done` and what was left out of the prompt.
+struct Answered {
+    done: AskDone,
+    dropped: Option<ContextDropped>,
 }
 
 /// Ends a run (when there is one) and the answer stream with `done` or `error`.
@@ -252,14 +270,14 @@ async fn conclude(
     client: &BrokClient,
     request: &Event,
     control: Option<&crate::runs::Control>,
-    outcome: anyhow::Result<AskDone>,
+    outcome: anyhow::Result<Answered>,
 ) {
     if let Some(control) = control {
         // Run events go to every subscriber: keep credentials out of the error.
         control.finish(outcome.as_ref().map(|_| ()).map_err(|e| redact_secrets(&format!("{e:#}")).0)).await;
     }
     let sent = match outcome {
-        Ok(done) => client.reply(request, &done).await,
+        Ok(Answered { done, dropped }) => client.reply(request, &AnswerDone { done, context_dropped: dropped }).await,
         Err(e) => {
             tracing::warn!(error = format!("{e:#}"), "ask failed");
             client.reply(request, &AskFailed { message: format!("{e:#}") }).await
@@ -398,7 +416,7 @@ async fn answer(
     dirty: &Dirty,
     classifier: &Classifier,
     control: Option<&crate::runs::Control>,
-) -> anyhow::Result<AskDone> {
+) -> anyhow::Result<Answered> {
     let ask: AskRequest = request.decode().context("malformed agent:ask payload")?;
     let steps = Steps::Ask(control);
     answer_one(client, request, settings, llm, members, dirty, classifier, &ask, steps, &mut None).await
@@ -427,7 +445,7 @@ async fn answer_one(
     ask: &AskRequest,
     steps: Steps<'_>,
     collect: &mut Option<String>,
-) -> anyhow::Result<AskDone> {
+) -> anyhow::Result<Answered> {
     let mut ask = for_sender(ask.clone(), &request.source, llm)?;
     let control = match steps {
         Steps::Ask(control) => control,
@@ -555,7 +573,7 @@ async fn answer_one(
         Err(why) => PackUse::not_used(why),
     });
     let (provider, model, sources, steps) = (answer.provider, answer.model, answer.sources, answer.steps);
-    Ok(AskDone { provider, model, sources, steps, usage, pack })
+    Ok(Answered { done: AskDone { provider, model, sources, steps, usage, pack }, dropped: answer.dropped })
 }
 
 /// Asks brok for the Context Pack of `query`, when it can: the error is why
@@ -612,6 +630,8 @@ pub(crate) struct Opened {
     pub(crate) sources: Vec<SourceRef>,
     /// Whether the Context Pack is in the prompt.
     pub(crate) packed: bool,
+    /// Found context that was left out because the window was full.
+    pub(crate) dropped: Option<ContextDropped>,
     pub(crate) first: Option<Result<String, LlmError>>,
     pub(crate) rest: Deltas,
     /// The model calls of a workflow; empty for a single answer.
@@ -629,6 +649,8 @@ pub(crate) struct Prepared {
     pub(crate) sources: Vec<SourceRef>,
     /// Whether the Context Pack is in the prompt.
     pub(crate) packed: bool,
+    /// Found context that was left out because the window was full.
+    pub(crate) dropped: Option<ContextDropped>,
 }
 
 /// How long a model that has a next one in line may send nothing before it is
@@ -715,6 +737,19 @@ pub(crate) fn prepare(
     if context.redactions > 0 {
         tracing::info!(count = context.redactions, "redacted secrets from the context");
     }
+    let dropped = crate::context::dropped(budget.context, hits, pack, context.text.is_empty());
+    if let Some(dropped) = &dropped {
+        // A zero context is a decision the user should be able to see, not a silent absence.
+        tracing::warn!(
+            provider = target.name,
+            reason = %dropped.reason,
+            budget_tokens = dropped.budget_tokens,
+            dropped_tokens = dropped.dropped_tokens,
+            search_results = dropped.parts.iter().find(|p| p.part == "search_results").map_or(0, |p| p.items),
+            context_pack = dropped.parts.iter().any(|p| p.part == "context_pack"),
+            "context_dropped: the prompt window is full, so no workspace context was sent"
+        );
+    }
     let history = history_messages(&ask.history, budget.history);
     let usage = budget.usage_of(system, &history, &ask.prompt, &context.text);
     tracing::info!(
@@ -731,8 +766,8 @@ pub(crate) fn prepare(
     );
     let mut messages = vec![Message::system(system)];
     messages.extend(history);
-    messages.push(Message::user(user_message(&ask.prompt, &context.text)));
-    Ok(Prepared { name: target.name.to_owned(), client: model, messages, sources: context.sources, packed })
+    messages.push(Message::user(user_message(&ask.prompt, &context.text, dropped.is_some())));
+    Ok(Prepared { name: target.name.to_owned(), client: model, messages, sources: context.sources, packed, dropped })
 }
 
 /// Sends a prepared prompt and waits for the answer to start.
@@ -753,6 +788,7 @@ async fn start_within(prepared: Prepared, limit: Option<Duration>) -> Result<Ope
         model: prepared.client.model().to_owned(),
         sources: prepared.sources,
         packed: prepared.packed,
+        dropped: prepared.dropped,
         first,
         rest,
         steps: Vec::new(),
@@ -1583,8 +1619,65 @@ pub(crate) mod tests {
 
     #[test]
     fn user_message_mentions_missing_context() {
-        assert!(user_message("why?", "").starts_with("No indexed workspace context"));
-        assert!(user_message("why?", "ctx\n\n").contains("## Workspace context"));
+        assert!(user_message("why?", "", false).starts_with("No indexed workspace context"));
+        assert!(user_message("why?", "ctx\n\n", false).contains("## Workspace context"));
+        // Found and left out is not the same as not found.
+        let dropped = user_message("why?", "", true);
+        assert!(dropped.contains("left out") && !dropped.contains("No indexed workspace context"), "{dropped}");
+    }
+
+    /// A prompt prepared against a window of `max` tokens with `system` as system prompt.
+    fn prepared(max: usize, system: &str, hits: &[SearchHit]) -> Prepared {
+        let mut settings = AgentSettings::default();
+        settings.context.max_input_tokens = Some(max);
+        let provider =
+            LlmProvider { base_url: "http://127.0.0.1:1/v1".into(), model: "m".into(), ..Default::default() };
+        let target = Target { name: "local", provider: &provider, settings: tuned(&settings, &provider, false) };
+        prepare(&target, system, &ask("why does the session end?"), hits, None).unwrap()
+    }
+
+    /// The guard: retrieved code that is trimmed to nothing because the window is full is reported, with counts, and
+    /// the model is not told that nothing matched. Without it the context vanished without a trace.
+    #[test]
+    fn context_trimmed_to_zero_is_reported_not_silent() {
+        let hits = vec![hit("a.rs", &"fn route() {}\n".repeat(200)), hit("b.rs", &"fn other() {}\n".repeat(100))];
+        // A long system prompt (a skill, say) takes the whole window: nothing is left for the context.
+        let system = "rule ".repeat(400);
+        let full = prepared(300, &system, &hits);
+        let dropped = full.dropped.expect("the dropped context must be reported");
+        assert_eq!(dropped.reason, "window_full");
+        assert_eq!(dropped.budget_tokens, 0);
+        assert_eq!(dropped.parts.len(), 1);
+        assert_eq!((dropped.parts[0].part.as_str(), dropped.parts[0].items), ("search_results", 2));
+        let expected: usize = hits.iter().map(|h| estimate_tokens(&h.content)).sum();
+        assert_eq!(dropped.dropped_tokens, expected);
+        assert!(full.sources.is_empty());
+        let text = &full.messages.last().unwrap().content;
+        assert!(text.contains("left out") && !text.contains("No indexed workspace context"), "{text}");
+        // The report says what was dropped, never the text of it.
+        assert!(!serde_json::to_string(&dropped).unwrap().contains("fn route"));
+
+        // Room for the context: nothing is reported.
+        let roomy = prepared(20_000, "sys", &hits);
+        assert!(roomy.dropped.is_none() && !roomy.sources.is_empty());
+        // Nothing found: nothing was dropped, and the model is told that nothing matched.
+        let nothing = prepared(300, &system, &[]);
+        assert!(nothing.dropped.is_none());
+        assert!(nothing.messages.last().unwrap().content.contains("No indexed workspace context matched"));
+    }
+
+    /// The notice travels with `agent:ask.done` as one more field, and a client that does not know it still reads
+    /// the payload.
+    #[test]
+    fn the_notice_is_an_extra_field_of_the_done_payload() {
+        let done = AskDone { provider: "p".into(), model: "m".into(), ..Default::default() };
+        let hits = vec![hit("a.rs", "x")];
+        let dropped = crate::context::dropped(Limit::Tokens(0), &hits, None, true);
+        let value = serde_json::to_value(AnswerDone { done: done.clone(), context_dropped: dropped }).unwrap();
+        assert_eq!(value["context_dropped"]["parts"][0]["part"], "search_results");
+        assert_eq!(serde_json::from_value::<AskDone>(value).unwrap(), done);
+        let none = serde_json::to_value(AnswerDone { done, context_dropped: None }).unwrap();
+        assert!(none.get("context_dropped").is_none());
     }
 
     /// Benchmark scenarios: the same ranked candidates, assembled with the legacy

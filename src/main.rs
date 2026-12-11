@@ -7,6 +7,7 @@
 //!
 //! It is launched by `brok run`; see the README for running it standalone.
 
+mod agent_exec;
 mod ask;
 mod cli;
 mod compaction;
@@ -17,6 +18,7 @@ mod orchestrate;
 mod pack;
 #[cfg(test)]
 mod pack_tests;
+mod provider;
 mod queue;
 mod review;
 mod runs;

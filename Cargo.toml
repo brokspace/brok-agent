@@ -1,10 +1,10 @@
 [package]
 name = "brok-agent"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Default Brokspace system shard: git change tracking, pre-indexation review and RAG answers"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 repository = "https://github.com/brokspace/brok-agent"
 homepage = "https://github.com/brokspace/brok"
 readme = "README.md"
