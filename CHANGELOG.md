@@ -16,6 +16,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - The contract for engineering-context providers (`src/provider.rs`, not wired into answers, so nothing changes): an adapter implements a read-only `ContextProvider`; only repositories the user linked are asked; a missing or broken provider yields no items instead of an error; items are rendered under their own heading apart from memories, redacted, and cut in a fixed order with the reason recorded. Discovery found no documented stable interface of Entire to build an adapter on yet; the findings and what would unblock one are in [docs/entire-context-provider.md](docs/entire-context-provider.md) ([#27](https://github.com/brokspace/brok-agent/issues/27)).
 - Conversation compaction, off by default: with `context.compaction.enabled: true`, a history estimated at `context.compaction.threshold_tokens` or more has its older turns replaced by a summary (objective, requirements, decisions, constraints, files and symbols, changes, open questions, test status, remaining work) in the system prompt, while the newest `keep_recent_turns` stay verbatim. The summarizing call is bounded, made only when the estimated savings justify it, redacted of secrets first, and reused for the next questions of the conversation; when it fails the history is sent as it was. Below the threshold, or with the setting off, requests are unchanged. Summaries live in memory only, apart from Brokspace memories. See [Conversation compaction](README.md#conversation-compaction) ([#24](https://github.com/brokspace/brok-agent/issues/24)).
 
+### Changed
+
+- License: now MIT only (a single `LICENSE` file, `license = "MIT"` in the manifests); releases up to v0.12.0 remain available under MIT OR Apache-2.0 ([#162](https://github.com/brokspace/brok-agent/issues/162)).
+
 ## [0.12.0] - 2026-12-09
 
 ### Added
