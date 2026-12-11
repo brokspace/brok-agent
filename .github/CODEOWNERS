@@ -1,2 +1,10 @@
-# Default reviewers for everything in this repository.
-* @paulowdev
+# Code owners. The last matching pattern wins. Every owner needs write access to this repository.
+# Sensitive paths are repeated on purpose: if another team is ever added to the default rule, they stay maintainers-only.
+# @paulowdev stays next to the team on every rule during the transition.
+* @brokspace/maintainers @paulowdev
+
+/.github/ @brokspace/maintainers @paulowdev
+/scripts/ @brokspace/maintainers @paulowdev
+Cargo.toml @brokspace/maintainers @paulowdev
+Cargo.lock @brokspace/maintainers @paulowdev
+/shard.json @brokspace/maintainers @paulowdev
