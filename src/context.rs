@@ -8,7 +8,9 @@
 
 use std::collections::BTreeSet;
 
-use brok_sdk::prelude::SearchHit;
+use brok_sdk::payload::{AskDone, Payload, topics};
+use brok_sdk::prelude::{ContextPack, SearchHit};
+use serde::{Deserialize, Serialize};
 
 /// Characters per token assumed for ASCII text. Code and identifiers
 /// tokenize at about 3 to 4 characters per token; 3 errs on the safe side.
@@ -92,6 +94,81 @@ impl TokenUsage {
     pub fn total(&self) -> usize {
         self.system + self.history + self.question + self.context
     }
+}
+
+/// Why the retrieved context is missing from a prompt, when it was found and there was no room for it. Counts and
+/// names only, never text. Sent with `agent:ask.done` as `context_dropped` (an additive field: a client that does not
+/// know it ignores it).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextDropped {
+    /// Always `window_full` for now: the budget left for context was too small for even the first item.
+    pub reason: String,
+    /// Estimated tokens the context was allowed (what is left of the window after the fixed parts and history).
+    pub budget_tokens: usize,
+    /// Estimated tokens of what was found and left out.
+    pub dropped_tokens: usize,
+    /// What was left out.
+    pub parts: Vec<DroppedPart>,
+}
+
+/// One kind of context that was left out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DroppedPart {
+    /// `search_results` or `context_pack`.
+    pub part: String,
+    /// How many hits, or 1 for the pack.
+    pub items: usize,
+    /// Estimated tokens.
+    pub tokens: usize,
+}
+
+/// `agent:ask.done` with the notice about dropped context: the protocol's [`AskDone`] and one more field.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnswerDone {
+    /// The protocol payload, flattened so that the wire format is `AskDone`'s plus the field below.
+    #[serde(flatten)]
+    pub done: AskDone,
+    /// Set only when found context was left out because the window was full.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_dropped: Option<ContextDropped>,
+}
+
+impl Payload for AnswerDone {
+    const TOPIC: &'static str = topics::AGENT_ASK_DONE;
+}
+
+/// What was found and not sent, when the context of a prompt ended up empty although there was something for it:
+/// `None` when it holds anything, or when nothing was found. `budget` is what the context was allowed.
+pub fn dropped(
+    budget: Limit,
+    hits: &[SearchHit],
+    pack: Option<&ContextPack>,
+    context_is_empty: bool,
+) -> Option<ContextDropped> {
+    if !context_is_empty {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if !hits.is_empty() {
+        let tokens = hits.iter().map(|hit| estimate_tokens(&hit.content)).sum();
+        parts.push(DroppedPart { part: "search_results".into(), items: hits.len(), tokens });
+    }
+    if let Some(pack) = pack {
+        parts.push(DroppedPart { part: "context_pack".into(), items: 1, tokens: estimate_tokens(&pack.text) });
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let budget_tokens = match budget {
+        Limit::Tokens(n) => n,
+        Limit::Chars(n) => n.div_ceil(ASCII_CHARS_PER_TOKEN),
+    };
+    Some(ContextDropped {
+        reason: "window_full".into(),
+        budget_tokens,
+        dropped_tokens: parts.iter().map(|p| p.tokens).sum(),
+        parts,
+    })
 }
 
 /// Drops hits that repeat what a better ranked hit already provides: the

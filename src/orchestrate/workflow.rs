@@ -111,7 +111,7 @@ async fn review(run: &Run<'_>) -> anyhow::Result<Opened> {
     let wait = timeout(run);
 
     let prepared = prepare(&drafter, run.system, run.ask, run.hits, run.pack)?;
-    let (sources, packed) = (prepared.sources.clone(), prepared.packed);
+    let (sources, packed, dropped) = (prepared.sources.clone(), prepared.packed, prepared.dropped.clone());
     let drafted_usage = prepared.client.meter();
     let draft = collect(&drafter, prepared, wait).await?;
     tracing::info!(provider = drafter.name, "draft written");
@@ -134,7 +134,7 @@ async fn review(run: &Run<'_>) -> anyhow::Result<Opened> {
                 explain(&e, reviewer.name, reviewer.provider)
             );
             let mut opened =
-                unreviewed(&drafter, draft, (sources, packed), &explain(&e, reviewer.name, reviewer.provider));
+                unreviewed(&drafter, draft, (sources, packed, dropped), &explain(&e, reviewer.name, reviewer.provider));
             opened.steps = vec![drafted, record(Role::Reviewer, &reviewer, false)];
             opened.usage = drafted_usage;
             Ok(opened)
@@ -143,13 +143,19 @@ async fn review(run: &Run<'_>) -> anyhow::Result<Opened> {
 }
 
 /// The draft as the answer, with a note that the review did not happen.
-fn unreviewed(drafter: &Target<'_>, draft: String, (sources, packed): (Vec<SourceRef>, bool), why: &str) -> Opened {
+fn unreviewed(
+    drafter: &Target<'_>,
+    draft: String,
+    (sources, packed, dropped): (Vec<SourceRef>, bool, Option<crate::context::ContextDropped>),
+    why: &str,
+) -> Opened {
     let note = format!("_The review step failed ({why}); this answer was not reviewed._\n\n");
     Opened {
         provider: drafter.name.to_owned(),
         model: drafter.provider.model.clone(),
         sources,
         packed,
+        dropped,
         first: Some(Ok(format!("{note}{draft}"))),
         rest: Box::pin(futures_util::stream::empty()),
         steps: Vec::new(),
