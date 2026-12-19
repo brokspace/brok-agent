@@ -661,3 +661,31 @@ fn claude_gets_only_the_handed_connectors_and_their_read_only_tools() {
     let plain = args(&Claude, &authorized_for(&provider, &read_only(dir.path()), &task())).join(" ");
     assert!(!plain.contains("--mcp-config=") && !plain.contains("allowedTools"));
 }
+
+#[test]
+fn edit_mode_is_off_unless_turned_on_and_then_writes_only_inside_the_repositories() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut policy = read_only(dir.path());
+    policy.mode = Mode::Edit;
+    policy.allowed_tools.insert(ToolClass::Write);
+    policy.approved.insert(crate::agent_exec::policy::Gate::Write);
+    for off in [claude(PathBuf::from("/x"), Vec::new(), false), codex(PathBuf::from("/x"), Vec::new(), false)] {
+        let refused = authorize(off.id(), &off.capabilities, &policy, &task(), &ConnectorRegistry::empty());
+        assert!(matches!(refused, Err(Refusal::Unsupported(m)) if m.contains("edit")), "{}", off.id());
+    }
+    let folder = std::fs::canonicalize(dir.path()).unwrap().display().to_string();
+    let provider = claude_with(PathBuf::from("/x"), Vec::new(), false, true);
+    let claude_args = args(&Claude, &authorized_for(&provider, &policy, &task()));
+    assert!(claude_args.contains(&"Read,Grep,Glob,Edit,Write".to_owned()), "{claude_args:?}");
+    assert!(claude_args.contains(&format!("--allowedTools=Edit(/{folder}/**)")), "{claude_args:?}");
+    assert!(claude_args.windows(2).any(|w| w == ["--permission-mode", "dontAsk"]), "never acceptEdits");
+    let provider = codex_with(PathBuf::from("/x"), Vec::new(), false, true);
+    let codex_args = args(&Codex, &authorized_for(&provider, &policy, &task()));
+    assert!(codex_args.windows(2).any(|w| w == ["--sandbox", "workspace-write"]), "{codex_args:?}");
+    assert!(codex_args.windows(2).any(|w| w == ["--add-dir", folder.as_str()]), "{codex_args:?}");
+    assert!(codex_args.contains(&"sandbox_workspace_write.network_access=false".to_owned()));
+    assert_eq!(codex_args.last().unwrap(), "-");
+    // A read-only run of the same provider stays read-only.
+    let read = args(&Codex, &authorized_for(&provider, &read_only(dir.path()), &task()));
+    assert!(read.windows(2).any(|w| w == ["--sandbox", "read-only"]) && !read.contains(&"--add-dir".to_owned()));
+}

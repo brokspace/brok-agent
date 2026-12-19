@@ -182,10 +182,24 @@ impl ConnectorRegistry {
     /// read-only tools. Tools that change things are never handed over (edit
     /// mode, the only one where they could be approved, is not offered).
     pub fn hand(&self, id: &str) -> Result<Handed, String> {
+        self.hand_with(id, &[])
+    }
+
+    /// Like [`ConnectorRegistry::hand`], plus the tools in `approved_writes`
+    /// that are not read-only: each one the user approved by name for this
+    /// task. A name that is not a tool of the connector is an error.
+    pub fn hand_with(&self, id: &str, approved_writes: &[String]) -> Result<Handed, String> {
         let connector = self.get(id).ok_or_else(|| format!("no connector called `{id}` is registered"))?;
         let server = connector.mcp_server().ok_or_else(|| format!("connector `{id}` cannot be handed to an agent"))?;
-        let tools: Vec<String> =
-            self.describe(id).into_iter().filter(|tool| tool.read_only).map(|tool| tool.name).collect();
+        let described = self.describe(id);
+        if let Some(unknown) = approved_writes.iter().find(|name| !described.iter().any(|tool| &tool.name == *name)) {
+            return Err(format!("connector `{id}` has no tool `{unknown}`"));
+        }
+        let tools: Vec<String> = described
+            .into_iter()
+            .filter(|tool| tool.read_only || approved_writes.contains(&tool.name))
+            .map(|tool| tool.name)
+            .collect();
         if tools.is_empty() {
             return Err(format!(
                 "connector `{id}` has no read-only tool: list the ones that only read in `read_only_tools`"
@@ -209,6 +223,9 @@ impl ConnectorRegistry {
             .ok_or_else(|| format!("connector `{connector}` has no tool `{tool}`"))?;
         if !spec.read_only && (policy.mode != Mode::Edit || !policy.approved.contains(&Gate::Write)) {
             return Err(format!("`{tool}` changes things: it needs an edit run with the write approval"));
+        }
+        if !spec.read_only && !policy.approved_tools.contains(&format!("{connector}/{tool}")) {
+            return Err(format!("`{tool}` changes things: approve `{connector}/{tool}` for this task"));
         }
         Ok(())
     }
@@ -312,15 +329,25 @@ mod tests {
     }
 
     fn authorized(registry: &ConnectorRegistry, mode: Mode, approved: &[Gate]) -> (Authorized, tempfile::TempDir) {
+        authorized_with(registry, mode, approved, &[]).unwrap()
+    }
+
+    fn authorized_with(
+        registry: &ConnectorRegistry,
+        mode: Mode,
+        approved: &[Gate],
+        tools: &[&str],
+    ) -> Result<(Authorized, tempfile::TempDir), Refusal> {
         let dir = tempfile::tempdir().unwrap();
         let mut policy = Policy::read_only(Level::Autonomous, scope(dir.path()));
         policy.mode = mode;
         policy.allowed_tools = BTreeSet::from([ToolClass::Read, ToolClass::Connector]);
         policy.connectors = vec!["github".into()];
         policy.approved = approved.iter().copied().collect();
+        policy.approved_tools = tools.iter().map(|t| (*t).to_owned()).collect();
         let mut caps = connector_capabilities();
         caps.modes.insert(Mode::Edit);
-        (authorize("fake", &caps, &policy, &task(), registry).unwrap(), dir)
+        Ok((authorize("fake", &caps, &policy, &task(), registry)?, dir))
     }
 
     #[test]
@@ -387,7 +414,24 @@ mod tests {
         assert!(registry.check_call(&read_only_run, "github", "nope").unwrap_err().contains("no tool"));
         assert!(registry.check_call(&read_only_run, "jira", "search").unwrap_err().contains("does not allow"));
         let (edit_run, _dir) = authorized(&registry, Mode::Edit, &[Gate::Connector, Gate::Write]);
-        assert!(registry.check_call(&edit_run, "github", "create_issue").is_ok());
+        assert!(
+            registry
+                .check_call(&edit_run, "github", "create_issue")
+                .unwrap_err()
+                .contains("approve `github/create_issue`"),
+            "an edit run alone does not approve a tool that writes"
+        );
+        assert_eq!(edit_run.connectors()[0].tools, ["search_issues"], "not handed over either");
+        let (approved, _dir) =
+            authorized_with(&registry, Mode::Edit, &[Gate::Connector, Gate::Write], &["github/create_issue"]).unwrap();
+        assert!(registry.check_call(&approved, "github", "create_issue").is_ok());
+        assert_eq!(approved.connectors()[0].tools, ["search_issues", "create_issue"]);
+        for (mode, tool) in
+            [(Mode::ReadOnly, "github/create_issue"), (Mode::Edit, "github/nope"), (Mode::Edit, "jira/x")]
+        {
+            let refused = authorized_with(&registry, mode, &[Gate::Connector, Gate::Write], &[tool]);
+            assert!(matches!(refused, Err(Refusal::InvalidPolicy(_))), "{tool} in {}", mode.name());
+        }
     }
 
     #[tokio::test]

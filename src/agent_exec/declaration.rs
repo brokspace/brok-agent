@@ -10,6 +10,7 @@
 //!       enabled: true         # off unless set: a declared provider is not even probed
 //!       path: /usr/local/bin/claude   # optional except for command: PATH is searched
 //!       env_pass: [ANTHROPIC_API_KEY] # names only; the environment is otherwise clean
+//!       edit: true            # offer `edit` mode (claude, codex, command); off unless set
 //!     reviewer:
 //!       kind: command
 //!       enabled: true
@@ -59,6 +60,9 @@ struct Entry {
     env_pass: Vec<String>,
     #[serde(default)]
     allow_untested_version: bool,
+    /// Offers `edit` mode. Off unless set; see [`super::edit`].
+    #[serde(default)]
+    edit: bool,
     #[serde(default)]
     version_args: Vec<String>,
     #[serde(default)]
@@ -108,6 +112,12 @@ impl Declarations {
             }
             if let Some(bad) = entry.env_pass.iter().find(|variable| !valid_variable(variable)) {
                 return Err(format!("`{name}`: `{bad}` is not a variable name that can be passed on"));
+            }
+            if entry.edit && matches!(entry.kind, Kind::Gemini | Kind::Qwen) {
+                return Err(format!("`{name}`: edit mode is offered for claude, codex and command providers only"));
+            }
+            if entry.modes.contains_key("edit") && !entry.edit {
+                return Err(format!("`{name}`: declaring an `edit` mode needs `edit: true`"));
             }
             if entry.kind == Kind::Command {
                 if entry.path.is_none() {
@@ -207,8 +217,12 @@ pub fn build(declarations: &Declarations, workspace: &Path) -> Built {
     let mut built = Built { registry: ProviderRegistry::empty(), skipped: Vec::new() };
     for (name, entry) in declarations.entries.iter().filter(|(_, entry)| entry.enabled) {
         let provider = program(entry, workspace).and_then(|program| match entry.kind {
-            Kind::Claude => Ok(adapters::claude(program, entry.env_pass.clone(), entry.allow_untested_version)),
-            Kind::Codex => Ok(adapters::codex(program, entry.env_pass.clone(), entry.allow_untested_version)),
+            Kind::Claude => {
+                Ok(adapters::claude_with(program, entry.env_pass.clone(), entry.allow_untested_version, entry.edit))
+            }
+            Kind::Codex => {
+                Ok(adapters::codex_with(program, entry.env_pass.clone(), entry.allow_untested_version, entry.edit))
+            }
             Kind::Gemini => Ok(adapters::gemini(program, entry.env_pass.clone(), entry.allow_untested_version)),
             Kind::Qwen => Ok(adapters::qwen(program, entry.env_pass.clone(), entry.allow_untested_version)),
             Kind::Command => {
@@ -262,6 +276,12 @@ mod tests {
         assert!(parse(json!({ "x": { "kind": "claude", "modes": { "read-only": ["--x"] } } })).is_err());
         assert!(parse(json!({ "x": { "kind": "command" } })).is_err(), "a command needs a path");
         assert!(parse(json!({ "x": { "kind": "claude", "env_pass": ["ANTHROPIC_API_KEY"] } })).is_ok());
+        assert!(parse(json!({ "x": { "kind": "gemini", "edit": true } })).is_err(), "no edit for gemini");
+        assert!(
+            parse(json!({ "x": { "kind": "command", "path": "/x", "modes": { "edit": ["{scope}"] } } })).is_err(),
+            "an edit template needs edit: true"
+        );
+        assert!(parse(json!({ "x": { "kind": "codex", "edit": true } })).is_ok());
     }
 
     #[test]

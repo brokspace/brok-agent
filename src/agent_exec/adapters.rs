@@ -24,8 +24,19 @@
 //! Gemini CLI and Qwen Code (added 2026-12-19) run in their own `plan`
 //! approval mode; see their dialects below.
 //!
-//! All are read-only in this release: their `plan` and `edit` modes are not
-//! offered, and a request for them is refused.
+//! `edit` mode (#194) is offered by Claude Code and Codex only, and only when
+//! the user turned it on for the provider (`edit: true`). The agent then works
+//! in isolated git worktrees ([`super::edit`]), never in the user's checkout:
+//!
+//! - Claude Code gets `Edit,Write` in `--tools` and, in `dontAsk` mode, an
+//!   `--allowedTools` rule `Edit(//<worktree>/**)` per worktree (the rule
+//!   covers every built-in tool that edits files); an edit anywhere else is
+//!   denied by its own permission system.
+//! - Codex runs `--sandbox workspace-write` with `--add-dir <worktree>`, no
+//!   network and `/tmp` not writable.
+//!
+//! Both run in a fresh, empty folder of their own; a file left there fails the
+//! run, since only the worktrees may change.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -100,6 +111,15 @@ pub struct CliProvider {
     env_pass: Vec<String>,
     /// The folder the agent runs in; `None`: an empty one in the user's cache.
     folder: Option<PathBuf>,
+}
+
+/// Turns `edit` mode on for a built-in adapter: the mode and the `write` class.
+fn with_edit(mut capabilities: Capabilities, edit: bool) -> Capabilities {
+    if edit {
+        capabilities.modes.insert(Mode::Edit);
+        capabilities.tools.insert(ToolClass::Write);
+    }
+    capabilities
 }
 
 impl CliProvider {
@@ -211,7 +231,22 @@ impl AgentProvider for CliProvider {
                 let why = format!("this authorization is for `{}`, not `{}`", authorized.provider(), self.id);
                 return recorder.finish(End::Unavailable(why), false, "");
             }
+            let edit = authorized.policy().mode == Mode::Edit;
             let folder = match self.check_program(authorized).and_then(|()| self.run_folder()) {
+                // An edit run gets a fresh folder of its own, checked after.
+                Ok(folder) if edit => {
+                    let own = folder.join(format!("edit-{}", uuid::Uuid::new_v4()));
+                    match std::fs::create_dir(&own) {
+                        Ok(()) => own,
+                        Err(e) => {
+                            return recorder.finish(
+                                End::Unavailable(format!("cannot prepare a folder: {e}")),
+                                false,
+                                "",
+                            );
+                        }
+                    }
+                }
                 Ok(folder) => folder,
                 Err(why) => return recorder.finish(End::Unavailable(why), false, ""),
             };
@@ -229,7 +264,19 @@ impl AgentProvider for CliProvider {
             for event in parser.end() {
                 events(recorder.push(event));
             }
-            recorder.finish(end, self.dialect.exit_confirms(), &stderr)
+            let mut result = recorder.finish(end, self.dialect.exit_confirms(), &stderr);
+            if edit {
+                let left = std::fs::read_dir(&invocation.cwd).map(|entries| entries.count()).unwrap_or(0);
+                let _ = std::fs::remove_dir_all(&invocation.cwd);
+                if left > 0 {
+                    let violation = format!("{left} file(s) written outside the worktrees");
+                    result.violations.push(violation.clone());
+                    result.status = super::event::Status::Failed;
+                    result.confirmation = None;
+                    result.reason = Some(violation);
+                }
+            }
+            result
         })
     }
 }
@@ -287,6 +334,9 @@ impl Claude {
         if authorized.allows(ToolClass::Search) {
             names.extend(["Grep", "Glob"]);
         }
+        if authorized.policy().mode == Mode::Edit && authorized.allows(ToolClass::Write) {
+            names.extend(["Edit", "Write"]);
+        }
         names.join(",")
     }
 }
@@ -321,19 +371,32 @@ impl Dialect for Claude {
         }
         args.push("--tools".into());
         args.push(Self::tool_names(authorized).into());
+        let mut allowed: Vec<String> = Vec::new();
+        // Edits only inside the worktrees (the repositories of an edit run):
+        // `//` starts an absolute path in a permission rule, and an `Edit`
+        // rule covers every built-in tool that edits files.
+        if authorized.policy().mode == Mode::Edit && authorized.allows(ToolClass::Write) {
+            for repository in authorized.repositories() {
+                allowed.push(format!("Edit(/{}/**)", repository.path.display()));
+            }
+        }
         // Connectors: their servers only (`--strict-mcp-config` drops every
-        // other), and only their read-only tools are allowed; in `dontAsk`
-        // mode every other tool is denied.
+        // other), and only their handed tools (read-only, or approved one by
+        // one in an edit run) are allowed; in `dontAsk` mode every other tool
+        // is denied.
         if !authorized.connectors().is_empty() {
             let servers: serde_json::Map<String, Value> =
                 authorized.connectors().iter().map(|c| (c.id.clone(), c.server.clone())).collect();
             let config = serde_json::json!({ "mcpServers": servers });
             args.push(format!("--mcp-config={config}").into());
-            let allowed: Vec<String> = authorized
-                .connectors()
-                .iter()
-                .flat_map(|c| c.tools.iter().map(move |tool| format!("mcp__{}__{tool}", c.id)))
-                .collect();
+            allowed.extend(
+                authorized
+                    .connectors()
+                    .iter()
+                    .flat_map(|c| c.tools.iter().map(move |tool| format!("mcp__{}__{tool}", c.id))),
+            );
+        }
+        if !allowed.is_empty() {
             args.push(format!("--allowedTools={}", allowed.join(",")).into());
         }
         if let Some(session) = &authorized.task().resume {
@@ -476,6 +539,11 @@ impl LineParser for ClaudeParser {
 /// Claude Code as an agent-execution provider, read-only. `program` is the
 /// executable, outside any repository.
 pub fn claude(program: PathBuf, env_pass: Vec<String>, allow_untested_version: bool) -> CliProvider {
+    claude_with(program, env_pass, allow_untested_version, false)
+}
+
+/// Claude Code, with `edit` mode when `edit` is set (off by default).
+pub fn claude_with(program: PathBuf, env_pass: Vec<String>, allow_untested_version: bool, edit: bool) -> CliProvider {
     CliProvider {
         id: "claude".into(),
         name: "Claude Code".into(),
@@ -485,16 +553,19 @@ pub fn claude(program: PathBuf, env_pass: Vec<String>, allow_untested_version: b
         allow_untested_version,
         // Its own permission system confines the tools to the folders given,
         // and takes the read-only tools of connectors.
-        capabilities: Capabilities {
-            connectors: true,
-            ..capabilities(
-                &[ToolClass::Read, ToolClass::Search, ToolClass::Connector],
-                true,
-                true,
-                true,
-                ScopeSupport::Enforced,
-            )
-        },
+        capabilities: with_edit(
+            Capabilities {
+                connectors: true,
+                ..capabilities(
+                    &[ToolClass::Read, ToolClass::Search, ToolClass::Connector],
+                    true,
+                    true,
+                    true,
+                    ScopeSupport::Enforced,
+                )
+            },
+            edit,
+        ),
         dialect: Box::new(Claude),
         env_pass,
         folder: None,
@@ -510,12 +581,13 @@ struct Codex;
 
 impl Dialect for Codex {
     fn args(&self, authorized: &Authorized) -> Vec<OsString> {
+        let edit = authorized.policy().mode == Mode::Edit && authorized.allows(ToolClass::Write);
         let mut args: Vec<String> = [
             "exec",
             "--json",
             "--skip-git-repo-check",
             "--sandbox",
-            "read-only",
+            if edit { "workspace-write" } else { "read-only" },
             "--ephemeral",
             "--ignore-user-config",
             "--ignore-rules",
@@ -535,6 +607,21 @@ impl Dialect for Codex {
         .iter()
         .map(|a| (*a).to_owned())
         .collect();
+        if edit {
+            // Writable: the worktrees and the run's own empty folder (checked
+            // after the run); no network, no temporary folders.
+            for setting in [
+                "sandbox_workspace_write.network_access=false",
+                "sandbox_workspace_write.exclude_slash_tmp=true",
+                "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+            ] {
+                args.extend(["-c".to_owned(), setting.to_owned()]);
+            }
+            for repository in authorized.repositories() {
+                args.push("--add-dir".into());
+                args.push(repository.path.display().to_string());
+            }
+        }
         if let Some(model) = authorized.task().model.as_deref().filter(|m| !m.trim().is_empty() && *m != "default") {
             args.push(format!("--model={}", model.trim()));
         }
@@ -631,6 +718,11 @@ impl LineParser for CodexParser {
 /// it read the whole machine, so the scope is only advisory: a policy must
 /// accept that by name.
 pub fn codex(program: PathBuf, env_pass: Vec<String>, allow_untested_version: bool) -> CliProvider {
+    codex_with(program, env_pass, allow_untested_version, false)
+}
+
+/// Codex, with `edit` mode when `edit` is set (off by default).
+pub fn codex_with(program: PathBuf, env_pass: Vec<String>, allow_untested_version: bool, edit: bool) -> CliProvider {
     CliProvider {
         id: "codex".into(),
         name: "Codex".into(),
@@ -638,7 +730,10 @@ pub fn codex(program: PathBuf, env_pass: Vec<String>, allow_untested_version: bo
         version_args: vec!["--version".into()],
         minimum: Some(CODEX_MINIMUM),
         allow_untested_version,
-        capabilities: capabilities(&[ToolClass::Read, ToolClass::Search], true, false, true, ScopeSupport::Advisory),
+        capabilities: with_edit(
+            capabilities(&[ToolClass::Read, ToolClass::Search], true, false, true, ScopeSupport::Advisory),
+            edit,
+        ),
         dialect: Box::new(Codex),
         env_pass,
         folder: None,
