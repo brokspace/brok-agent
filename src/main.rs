@@ -101,7 +101,20 @@ async fn run() -> anyhow::Result<()> {
         tracing::info!(members = context.members.len(), "answers also draw on the Meta Workspace members");
     }
     let llm = Arc::new(LlmConfig::from_value(&context.llm)?);
-    client.subscribe([TopicPattern::new(topics::AGENT_ASK)?, TopicPattern::new(runs::AGENT_RUN)?]).await?;
+    // Agent-execution providers (brok-agent#28): only from the user's own file, off unless enabled there.
+    let exec = agent_exec::service::Service::from_config(
+        agent_exec::service::config_dir().as_deref(),
+        &context.workspace_root,
+        context.members.iter().map(|m| (m.id.clone(), m.root.clone())).collect(),
+    )
+    .map(Arc::new);
+    let mut patterns = vec![TopicPattern::new(topics::AGENT_ASK)?, TopicPattern::new(runs::AGENT_RUN)?];
+    if exec.is_some() {
+        for topic in agent_exec::service::topics() {
+            patterns.push(TopicPattern::new(topic)?);
+        }
+    }
+    client.subscribe(patterns).await?;
 
     cli::set_workspace(context.workspace_root.clone());
     let reviewer = Reviewer::new(&settings.review, &llm, context.workspace_root.clone()).unwrap_or_else(|e| {
@@ -209,6 +222,10 @@ async fn run() -> anyhow::Result<()> {
                             ask::end_stopped(&client, id).await;
                         }
                     });
+                }
+                Some(event) if exec.is_some() && agent_exec::service::topics().contains(event.topic.as_str()) => {
+                    let service = Arc::clone(exec.as_ref().expect("checked"));
+                    tokio::spawn(agent_exec::service::handle(client.clone(), service, event));
                 }
                 Some(event) if event.is::<RequestCancelled>() => match event.decode::<RequestCancelled>() {
                     Ok(cancelled) if pending.cancel(cancelled.request) => {

@@ -93,11 +93,16 @@ fn claude_refuses_what_it_does_not_offer() {
     let dir = tempfile::tempdir().unwrap();
     let provider = claude("/bin/claude".into(), Vec::new(), false);
     let mut policy = read_only(dir.path());
-    for mode in [Mode::Plan, Mode::Edit] {
-        policy.mode = mode;
-        let result = authorize("claude", &provider.capabilities, &policy, &task(), &ConnectorRegistry::empty());
-        assert!(matches!(result, Err(Refusal::Unsupported(_))), "{mode:?}");
-    }
+    policy.mode = Mode::Edit;
+    let result = authorize("claude", &provider.capabilities, &policy, &task(), &ConnectorRegistry::empty());
+    assert!(matches!(result, Err(Refusal::Unsupported(_))));
+    // Plan runs under the read-only limits and says so in the prompt.
+    policy.mode = Mode::Plan;
+    let planned = authorized_for(&provider, &policy, &task());
+    assert!(
+        planned.prompt().contains("numbered plan")
+            && args(&Claude, &planned).join(" ").contains("--tools Read,Grep,Glob")
+    );
     policy.mode = Mode::ReadOnly;
     policy.allowed_tools.insert(ToolClass::Web);
     policy.approved.insert(Gate::Network);
