@@ -21,7 +21,10 @@
 //!   vendor does not document `turn.failed`, `error` or most item fields, so
 //!   those are read defensively and never decide success alone.
 //!
-//! Both are read-only in this release: their `plan` and `edit` modes are not
+//! Gemini CLI and Qwen Code (added 2026-12-19) run in their own `plan`
+//! approval mode; see their dialects below.
+//!
+//! All are read-only in this release: their `plan` and `edit` modes are not
 //! offered, and a request for them is refused.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -368,15 +371,23 @@ fn claude_class(tool: &str) -> ToolClass {
 
 /// The part of a tool's input that says what it acts on.
 fn tool_target(input: &Value) -> Option<String> {
-    ["file_path", "path", "pattern", "command", "url", "query"]
+    ["file_path", "absolute_path", "path", "dir_path", "pattern", "command", "url", "query"]
         .iter()
         .find_map(|key| text(input, key))
         .map(str::to_owned)
 }
 
-#[derive(Default)]
 struct ClaudeParser {
     open: BTreeMap<String, (ToolClass, String, Option<String>)>,
+    /// Sorts a tool name into a class: Qwen Code prints the same events with
+    /// its own tool names.
+    classify: fn(&str) -> ToolClass,
+}
+
+impl Default for ClaudeParser {
+    fn default() -> Self {
+        Self { open: BTreeMap::new(), classify: claude_class }
+    }
 }
 
 impl LineParser for ClaudeParser {
@@ -397,7 +408,7 @@ impl LineParser for ClaudeParser {
                         }
                         Some("tool_use") => {
                             let tool = text(block, "name").unwrap_or("unknown").to_owned();
-                            let class = claude_class(&tool);
+                            let class = (self.classify)(&tool);
                             let target = block.get("input").and_then(tool_target);
                             if let Some(id) = text(block, "id") {
                                 self.open.insert(id.to_owned(), (class, tool.clone(), target.clone()));
@@ -436,7 +447,7 @@ impl LineParser for ClaudeParser {
                 }));
                 for denial in value.get("permission_denials").and_then(Value::as_array).into_iter().flatten() {
                     let tool = text(denial, "tool_name").unwrap_or("unknown").to_owned();
-                    let class = claude_class(&tool);
+                    let class = (self.classify)(&tool);
                     let target = denial.get("tool_input").and_then(tool_target).unwrap_or_default();
                     events.push(Event::ApprovalNeeded {
                         gate: gate_for(class),
@@ -629,6 +640,219 @@ pub fn codex(program: PathBuf, env_pass: Vec<String>, allow_untested_version: bo
         allow_untested_version,
         capabilities: capabilities(&[ToolClass::Read, ToolClass::Search], true, false, true, ScopeSupport::Advisory),
         dialect: Box::new(Codex),
+        env_pass,
+        folder: None,
+    }
+}
+
+// ----------------------------------------------------------------- Gemini CLI
+
+/// Oldest `gemini` the flags below were checked against.
+const GEMINI_MINIMUM: Version = (0, 74, 1);
+
+/// Gemini CLI, headless (the prompt on stdin, no TTY) in its own read-only
+/// `plan` approval mode, for both read-only and plan tasks. Checked on
+/// 2026-12-19 against `gemini --help` 0.74.1 and the `stream-json` events of
+/// its bundle (`init`, `message`, `tool_use`, `tool_result`, `error`,
+/// `result`); no agent was run.
+struct Gemini;
+
+impl Dialect for Gemini {
+    fn args(&self, authorized: &Authorized) -> Vec<OsString> {
+        let mut args: Vec<OsString> =
+            ["--output-format", "stream-json", "--approval-mode", "plan", "--extensions", "none"]
+                .iter()
+                .map(OsString::from)
+                .collect();
+        for repository in authorized.repositories() {
+            args.push("--include-directories".into());
+            args.push(repository.path.clone().into_os_string());
+        }
+        // No resume: `--resume` takes an index or `latest`, not the session id
+        // the `init` event reports, so the capability is not offered.
+        if let Some(model) = authorized.task().model.as_deref().filter(|m| !m.trim().is_empty() && *m != "default") {
+            args.push(format!("--model={}", model.trim()).into());
+        }
+        args
+    }
+
+    fn parser(&self) -> Box<dyn LineParser> {
+        Box::new(GeminiParser::default())
+    }
+}
+
+fn gemini_class(tool: &str) -> ToolClass {
+    match tool {
+        "read_file" | "read_many_files" => ToolClass::Read,
+        "grep_search" | "search_file_content" | "glob" | "list_directory" | "ls" => ToolClass::Search,
+        "write_file" | "replace" | "edit" => ToolClass::Write,
+        "run_shell_command" => ToolClass::Shell,
+        "web_fetch" | "google_web_search" | "web_search" => ToolClass::Web,
+        name if name.contains("__") => ToolClass::Connector,
+        _ => ToolClass::Other,
+    }
+}
+
+#[derive(Default)]
+struct GeminiParser {
+    open: BTreeMap<String, (ToolClass, String, Option<String>)>,
+    message: String,
+}
+
+impl LineParser for GeminiParser {
+    fn line(&mut self, line: &str) -> Vec<Event> {
+        let Ok(value) = serde_json::from_str::<Value>(line) else { return Vec::new() };
+        match text(&value, "type") {
+            Some("init") => vec![Event::Started { session: text(&value, "session_id").map(str::to_owned) }],
+            Some("message") if text(&value, "role") == Some("assistant") => {
+                // Deltas: kept for the summary, not one step per fragment.
+                self.message.push_str(text(&value, "content").unwrap_or_default());
+                Vec::new()
+            }
+            Some("tool_use") => {
+                let mut events = self.flush();
+                let tool = text(&value, "tool_name").unwrap_or("unknown").to_owned();
+                let class = gemini_class(&tool);
+                let target = value.get("parameters").and_then(tool_target);
+                if let Some(id) = text(&value, "tool_id") {
+                    self.open.insert(id.to_owned(), (class, tool.clone(), target.clone()));
+                }
+                events.push(Event::ToolCall { class, tool, target, outcome: Outcome::Started });
+                events
+            }
+            Some("tool_result") => {
+                let Some((class, tool, target)) = text(&value, "tool_id").and_then(|id| self.open.remove(id)) else {
+                    return Vec::new();
+                };
+                let failed = text(&value, "status") != Some("success");
+                let outcome = if failed { Outcome::Failed } else { Outcome::Done };
+                vec![Event::ToolCall { class, tool, target, outcome }]
+            }
+            // A warning or a recoverable error: the result decides.
+            Some("error") => {
+                vec![Event::Step { text: format!("error: {}", text(&value, "message").unwrap_or("unknown")) }]
+            }
+            Some("result") => {
+                let summary = std::mem::take(&mut self.message);
+                let stats = value.get("stats");
+                let mut events = vec![Event::Usage(Usage {
+                    input_tokens: stats.and_then(|s| number(s, "input_tokens")),
+                    output_tokens: stats.and_then(|s| number(s, "output_tokens")),
+                    cached_input_tokens: stats.and_then(|s| number(s, "cached")),
+                    cost_usd: None,
+                })];
+                if !summary.trim().is_empty() {
+                    events.push(Event::Step { text: summary.clone() });
+                }
+                if text(&value, "status") == Some("success") {
+                    events.push(Event::Completed { summary });
+                } else {
+                    let reason = value.pointer("/error/message").and_then(Value::as_str).unwrap_or("error");
+                    events.push(Event::Failed { reason: reason.to_owned() });
+                }
+                events
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+impl GeminiParser {
+    /// The text said before a tool call, as one step. The summary keeps only
+    /// what follows the last tool call.
+    fn flush(&mut self) -> Vec<Event> {
+        let text = std::mem::take(&mut self.message);
+        if text.trim().is_empty() { Vec::new() } else { vec![Event::Step { text }] }
+    }
+}
+
+/// Gemini CLI as an agent-execution provider, read-only through its `plan`
+/// approval mode. Its file tools stay inside the folders it is given, but
+/// nothing outside the program enforces that, so the scope is advisory.
+pub fn gemini(program: PathBuf, env_pass: Vec<String>, allow_untested_version: bool) -> CliProvider {
+    CliProvider {
+        id: "gemini".into(),
+        name: "Gemini CLI".into(),
+        program,
+        version_args: vec!["--version".into()],
+        minimum: Some(GEMINI_MINIMUM),
+        allow_untested_version,
+        capabilities: capabilities(&[ToolClass::Read, ToolClass::Search], true, false, true, ScopeSupport::Advisory),
+        dialect: Box::new(Gemini),
+        env_pass,
+        folder: None,
+    }
+}
+
+// ----------------------------------------------------------------- Qwen Code
+
+/// Oldest `qwen` the flags below were checked against.
+const QWEN_MINIMUM: Version = (0, 30, 6);
+
+/// Qwen Code, headless, in its `plan` approval mode ("analyze only, do not
+/// modify files or execute commands"), with only the read tools the policy
+/// allows and every customization (hooks, extensions, MCP servers, context
+/// files) off. Its `stream-json` output has the Claude Code shape. Checked on
+/// 2026-12-19 against `qwen --help` 0.30.6; no agent was run.
+struct Qwen;
+
+impl Qwen {
+    fn tool_names(authorized: &Authorized) -> Vec<&'static str> {
+        let mut names = Vec::new();
+        if authorized.allows(ToolClass::Read) {
+            names.push("read_file");
+        }
+        if authorized.allows(ToolClass::Search) {
+            names.extend(["grep_search", "glob", "list_directory"]);
+        }
+        names
+    }
+}
+
+impl Dialect for Qwen {
+    fn args(&self, authorized: &Authorized) -> Vec<OsString> {
+        let mut args: Vec<OsString> = ["--output-format", "stream-json", "--approval-mode", "plan", "--safe-mode"]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        if !authorized.task().keep_session && authorized.task().resume.is_none() {
+            args.push("--chat-recording=false".into());
+        }
+        for repository in authorized.repositories() {
+            args.push("--add-dir".into());
+            args.push(repository.path.clone().into_os_string());
+        }
+        // An empty list would mean the default tools: name one at least.
+        let tools = Self::tool_names(authorized);
+        args.push(
+            format!("--core-tools={}", if tools.is_empty() { "read_file".into() } else { tools.join(",") }).into(),
+        );
+        if let Some(session) = &authorized.task().resume {
+            args.push(format!("--resume={session}").into());
+        }
+        if let Some(model) = authorized.task().model.as_deref().filter(|m| !m.trim().is_empty() && *m != "default") {
+            args.push(format!("--model={}", model.trim()).into());
+        }
+        args
+    }
+
+    fn parser(&self) -> Box<dyn LineParser> {
+        Box::new(ClaudeParser { open: BTreeMap::new(), classify: gemini_class })
+    }
+}
+
+/// Qwen Code as an agent-execution provider, read-only. Like Gemini CLI, from
+/// which it derives, its scope is advisory.
+pub fn qwen(program: PathBuf, env_pass: Vec<String>, allow_untested_version: bool) -> CliProvider {
+    CliProvider {
+        id: "qwen".into(),
+        name: "Qwen Code".into(),
+        program,
+        version_args: vec!["--version".into()],
+        minimum: Some(QWEN_MINIMUM),
+        allow_untested_version,
+        capabilities: capabilities(&[ToolClass::Read, ToolClass::Search], true, true, true, ScopeSupport::Advisory),
+        dialect: Box::new(Qwen),
         env_pass,
         folder: None,
     }

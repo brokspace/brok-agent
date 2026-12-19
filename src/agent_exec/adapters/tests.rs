@@ -558,6 +558,82 @@ async fn a_declared_text_program_is_confirmed_by_its_exit_code_only_and_says_so(
 }
 
 #[test]
+fn gemini_and_qwen_run_in_their_plan_approval_mode_with_nothing_widening() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = read_only(dir.path());
+    let provider = gemini("/bin/gemini".into(), Vec::new(), false);
+    let line = args(&Gemini, &authorized_for(&provider, &policy, &task())).join(" ");
+    assert!(line.starts_with("--output-format stream-json --approval-mode plan --extensions none"), "{line}");
+    assert!(line.contains("--include-directories"), "{line}");
+    let provider = qwen("/bin/qwen".into(), Vec::new(), false);
+    let line = args(&Qwen, &authorized_for(&provider, &policy, &task())).join(" ");
+    assert!(line.starts_with("--output-format stream-json --approval-mode plan --safe-mode"), "{line}");
+    assert!(line.contains("--core-tools=read_file") && line.contains("--add-dir"), "{line}");
+    for line in
+        [line, args(&Gemini, &authorized_for(&gemini("/bin/g".into(), Vec::new(), false), &policy, &task())).join(" ")]
+    {
+        for forbidden in WIDENING {
+            assert!(!line.to_lowercase().contains(forbidden), "{forbidden} in {line}");
+        }
+    }
+    // Both confine nothing outside the program: the policy must accept that.
+    let strict = Policy::read_only(Level::Guided, scope(dir.path()));
+    for provider in [gemini("/bin/g".into(), Vec::new(), false), qwen("/bin/q".into(), Vec::new(), false)] {
+        assert!(
+            authorize(provider.id(), &provider.capabilities, &strict, &task(), &ConnectorRegistry::empty()).is_err()
+        );
+    }
+}
+
+#[test]
+fn gemini_stream_events_become_steps_tools_usage_and_a_completion() {
+    let events = lines(
+        &mut GeminiParser::default(),
+        &[
+            r#"{"type":"init","session_id":"s1","model":"m"}"#,
+            r#"{"type":"message","role":"user","content":"secret prompt"}"#,
+            r#"{"type":"message","role":"assistant","content":"Looking","delta":true}"#,
+            r#"{"type":"tool_use","tool_name":"read_file","tool_id":"t1","parameters":{"absolute_path":"/r/a.rs"}}"#,
+            r#"{"type":"tool_result","tool_id":"t1","status":"success","output":"..."}"#,
+            r#"{"type":"message","role":"assistant","content":"Done.","delta":true}"#,
+            r#"{"type":"result","status":"success","stats":{"input_tokens":10,"output_tokens":3,"cached":2}}"#,
+        ],
+    );
+    assert!(matches!(&events[0], Event::Started { session: Some(s) } if s == "s1"));
+    assert!(events.iter().any(|e| matches!(e, Event::ToolCall { class: ToolClass::Read, outcome: Outcome::Done, target: Some(t), .. } if t == "/r/a.rs")));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Usage(u) if u.input_tokens == Some(10) && u.cached_input_tokens == Some(2)))
+    );
+    assert!(matches!(events.last(), Some(Event::Completed { summary }) if summary == "Done."));
+    assert!(!format!("{events:?}").contains("secret prompt"));
+
+    let failed = lines(
+        &mut GeminiParser::default(),
+        &[
+            r#"{"type":"error","severity":"warning","message":"slow"}"#,
+            r#"{"type":"result","status":"error","error":{"message":"quota"}}"#,
+        ],
+    );
+    assert!(matches!(failed.last(), Some(Event::Failed { reason }) if reason == "quota"));
+}
+
+#[test]
+fn qwen_reads_claude_shaped_events_with_its_own_tool_names() {
+    let mut parser = Qwen.parser();
+    let events = lines(
+        parser.as_mut(),
+        &[
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"u1","name":"write_file","input":{"file_path":"/r/x"}}]}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","usage":{}}"#,
+        ],
+    );
+    assert!(events.iter().any(|e| matches!(e, Event::ToolCall { class: ToolClass::Write, .. })));
+    assert!(matches!(events.last(), Some(Event::Completed { .. })));
+}
+
+#[test]
 fn claude_gets_only_the_handed_connectors_and_their_read_only_tools() {
     use crate::agent_exec::connector::{FakeConnector, ToolSpec};
     let dir = tempfile::tempdir().unwrap();
