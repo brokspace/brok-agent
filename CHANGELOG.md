@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Added
 
+- Agent execution: `edit` mode, approval first and off by default (`edit: true` per provider in `agent-exec.json`; Claude Code, Codex and command providers). The agent edits isolated git worktrees, never the user's checkout; a completed run publishes a diff preview as `tool` and `approval_required` events (brok's `--allow-writes` shapes), and only `agent:exec.approval` with `approve` commits the changes to a new branch `brok/exec/<task id>`. Connector tools that write need a per-tool approval (`approved_tools`). The ignored real-agent test now takes `gemini` and `qwen` too (#194).
 - Agent execution: Gemini CLI (`kind: gemini`) and Qwen Code (`kind: qwen`) providers in `agent-exec.json`, read-only and plan only, both run in the agent's own `plan` approval mode with advisory scope; off unless enabled (#183).
 - Agent execution: MCP integrations installed with `brok integration` can be handed to Claude Code runs (`connectors` in `agent-exec.json`, `connectors` and `approved: ["connector"]` in `agent:exec`). Only approved integrations that the user switches on are used, and only the tools the user lists in `read_only_tools` are allowed (#183).
 

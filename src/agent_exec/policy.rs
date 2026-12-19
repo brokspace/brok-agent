@@ -147,6 +147,9 @@ pub struct Policy {
     /// Accept a provider that is only told where to work
     /// ([`ScopeSupport::Advisory`]).
     pub accept_advisory_scope: bool,
+    /// Connector tools that change things, approved one by one for this task
+    /// as `connector/tool`. Only in edit mode; read-only tools need no entry.
+    pub approved_tools: BTreeSet<String>,
 }
 
 impl Policy {
@@ -163,6 +166,7 @@ impl Policy {
             approved: BTreeSet::new(),
             plan_approved: false,
             accept_advisory_scope: false,
+            approved_tools: BTreeSet::new(),
         }
     }
 
@@ -257,7 +261,8 @@ impl Authorized {
         text.push_str(if policy.mode.is_read_only() {
             "Do not create, change or delete any file, and run nothing that changes anything.\n"
         } else {
-            "You may change files inside the scope only.\n"
+            "You may change files inside the scope only. Your changes are a proposal: \
+             the user reviews the diff and nothing is applied without their approval.\n"
         });
         if policy.mode == Mode::Plan {
             text.push_str(
@@ -372,9 +377,24 @@ pub fn authorize(
     if !policy.connectors.is_empty() && !policy.allowed_tools.contains(&ToolClass::Connector) {
         return Err(invalid("connectors need the `connector` tool class".into()));
     }
+    let mut writes: std::collections::BTreeMap<&str, Vec<String>> = std::collections::BTreeMap::new();
+    for entry in &policy.approved_tools {
+        let (connector, tool) = entry
+            .split_once('/')
+            .filter(|(c, t)| !c.is_empty() && !t.is_empty())
+            .ok_or_else(|| invalid(format!("`{entry}` is not `connector/tool`")))?;
+        if policy.mode != Mode::Edit {
+            return Err(invalid(format!("`{entry}` changes things: connector tools that write need edit mode")));
+        }
+        if !policy.connectors.iter().any(|id| id == connector) {
+            return Err(invalid(format!("`{entry}` names a connector the policy does not hand over")));
+        }
+        writes.entry(connector).or_default().push(tool.to_owned());
+    }
     let mut handed = Vec::new();
     for id in &policy.connectors {
-        handed.push(connectors.hand(id).map_err(invalid)?);
+        let approved = writes.get(id.as_str()).map(Vec::as_slice).unwrap_or_default();
+        handed.push(connectors.hand_with(id, approved).map_err(invalid)?);
     }
 
     if !capabilities.modes.contains(&policy.mode) {
