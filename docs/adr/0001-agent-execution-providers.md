@@ -75,3 +75,11 @@ Remaining, so the issue stays open: wiring (setting, `/work` caller, status on t
 - A newer agent can change its flags or events; the minimum version and the defensive parsers contain it, and an agent that stops confirming completion shows as `Unconfirmed`, not as success.
 - A recorded tool call of a class the policy did not allow fails the run after the fact: the agent's own limits are the first line, this is the second, and neither is a sandbox (a Codex run can read what the user can read).
 - Revisit the level table when brok#77 defines checkpoints in detail, and the network and connector gates when brok#87 defines connector trust.
+
+## Update 2026-12-19: connectors from `brok integration` (#183)
+
+- Source: `brok -C <workspace> integration list --json` (brok ADR 0047). Only rows that are `approved` and switched on in the user's `agent-exec.json` (`connectors.<name>.enabled`) become connectors. brok-agent never reads brok.yml or the trust record itself.
+- **Read-only by default.** The registry's tool list says nothing about what a tool changes, so a tool is read-only only when the user lists it in `read_only_tools`. Only those tools are handed over. Write tools would need edit mode, which stays refused.
+- Servers are given the way `brok setup agents` writes them: stdio through `brok -C <workspace> integration exec <name>` (approval checked again, secrets resolved at start), remote by URL with `Bearer ${VAR}`. `VAR` must be in the provider's `env_pass`. Needs `token_env` in `list --json` (brok 0.36+); without it the remote server gets no header.
+- Claude Code reports `connectors: true`: `--mcp-config` with only these servers (with `--strict-mcp-config`) and `--allowedTools` with only `mcp__<id>__<tool>` for the read-only tools; `dontAsk` denies the rest. Codex, Gemini CLI and Qwen Code stay `connectors: false`.
+- A request asks with `connectors: [ids]`. The connector gate is approved with `approved: ["connector"]`, the only gate a request can approve.

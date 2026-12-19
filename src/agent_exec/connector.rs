@@ -92,8 +92,25 @@ pub trait ToolConnector: Send + Sync {
 
     fn availability(&self) -> BoxFuture<'_, ConnectorAvailability>;
 
+    /// The MCP server entry an agent is given to reach this connector itself
+    /// (the `mcpServers` value: `{type, command, args}` or `{type, url,
+    /// headers}`), with no secret value in it. `None`: the connector cannot be
+    /// handed to an agent, only called through [`ConnectorRegistry::invoke`].
+    fn mcp_server(&self) -> Option<serde_json::Value> {
+        None
+    }
+
     /// Calls a tool. Callers go through [`ConnectorRegistry::check_call`] first.
     fn invoke<'a>(&'a self, call: &'a ToolInvocation) -> BoxFuture<'a, Result<ToolOutput, ConnectorError>>;
+}
+
+/// A connector handed to an agent for one run: its MCP server entry and the
+/// only tools the agent may call, all read-only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Handed {
+    pub id: String,
+    pub server: serde_json::Value,
+    pub tools: Vec<String>,
 }
 
 /// The connectors a user installed. Empty until a connector shard exists.
@@ -161,6 +178,22 @@ impl ConnectorRegistry {
             .collect()
     }
 
+    /// What an agent is given for the connector `id`: its server and its
+    /// read-only tools. Tools that change things are never handed over (edit
+    /// mode, the only one where they could be approved, is not offered).
+    pub fn hand(&self, id: &str) -> Result<Handed, String> {
+        let connector = self.get(id).ok_or_else(|| format!("no connector called `{id}` is registered"))?;
+        let server = connector.mcp_server().ok_or_else(|| format!("connector `{id}` cannot be handed to an agent"))?;
+        let tools: Vec<String> =
+            self.describe(id).into_iter().filter(|tool| tool.read_only).map(|tool| tool.name).collect();
+        if tools.is_empty() {
+            return Err(format!(
+                "connector `{id}` has no read-only tool: list the ones that only read in `read_only_tools`"
+            ));
+        }
+        Ok(Handed { id: id.to_owned(), server, tools })
+    }
+
     /// Whether `authorized` lets the agent call `tool` of `connector`: the
     /// connector was named by the policy and the tool exists, and a tool that
     /// is not read-only also needs an edit-capable, approved run.
@@ -221,6 +254,10 @@ impl ToolConnector for FakeConnector {
 
     fn required_secrets(&self) -> Vec<String> {
         vec!["FAKE_TOKEN".into()]
+    }
+
+    fn mcp_server(&self) -> Option<serde_json::Value> {
+        Some(serde_json::json!({ "type": "stdio", "command": "fake", "args": [] }))
     }
 
     fn availability(&self) -> BoxFuture<'_, ConnectorAvailability> {

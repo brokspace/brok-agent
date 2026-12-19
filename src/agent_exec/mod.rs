@@ -46,6 +46,7 @@ pub mod adapters;
 pub mod connector;
 pub mod declaration;
 pub mod event;
+pub mod integration;
 pub mod policy;
 mod runner;
 pub mod service;

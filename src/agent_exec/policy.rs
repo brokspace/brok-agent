@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use super::connector::ConnectorRegistry;
+use super::connector::{ConnectorRegistry, Handed};
 use super::{Capabilities, Mode, Repository, Scope, ScopeSupport, Task, ToolClass};
 use crate::guardrails::{redact_secrets, validate_prompt};
 
@@ -211,6 +211,8 @@ pub struct Authorized {
     policy: Policy,
     task: Task,
     scope_support: ScopeSupport,
+    /// The connectors handed to the agent, with their read-only tools.
+    connectors: Vec<Handed>,
 }
 
 impl Authorized {
@@ -228,6 +230,11 @@ impl Authorized {
 
     pub fn scope_support(&self) -> ScopeSupport {
         self.scope_support
+    }
+
+    /// The connectors the agent is given, each with only its read-only tools.
+    pub fn connectors(&self) -> &[Handed] {
+        &self.connectors
     }
 
     /// The repositories, with canonical folders.
@@ -365,10 +372,9 @@ pub fn authorize(
     if !policy.connectors.is_empty() && !policy.allowed_tools.contains(&ToolClass::Connector) {
         return Err(invalid("connectors need the `connector` tool class".into()));
     }
+    let mut handed = Vec::new();
     for id in &policy.connectors {
-        if connectors.get(id).is_none() {
-            return Err(invalid(format!("no connector called `{id}` is registered")));
-        }
+        handed.push(connectors.hand(id).map_err(invalid)?);
     }
 
     if !capabilities.modes.contains(&policy.mode) {
@@ -418,6 +424,7 @@ pub fn authorize(
         policy: Policy { scope, ..policy.clone() },
         task: task.clone(),
         scope_support: capabilities.scope,
+        connectors: handed,
     })
 }
 

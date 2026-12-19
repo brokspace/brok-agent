@@ -16,7 +16,11 @@
 //! - `agent:exec.list` (request) → reply `agent:exec.listed`
 //!   `{contract, providers: [{id, state, version?, reason?, modes?}]}`.
 //! - `agent:exec` (request) `{task_id, provider, prompt, mode?, level?,
-//!   workspace?, repositories?, accept_advisory_scope?, wall_seconds?, model?}`
+//!   workspace?, repositories?, accept_advisory_scope?, wall_seconds?, model?,
+//!   connectors?, approved?}`. `connectors` are ids of integrations switched
+//!   on under `connectors` in `agent-exec.json` (see [`integration`]); they
+//!   need `approved: ["connector"]` (or a level that proceeds) and a provider
+//!   that takes connectors (Claude Code).
 //!   → reply `agent:exec.result` (see [`result_json`]). `mode` is `read-only`
 //!   (default) or `plan`; `edit` is refused until writes have an approval
 //!   flow. `repositories` are ids: `workspace` (this workspace, the default)
@@ -26,7 +30,7 @@
 //!   task_id, kind: "tool" | "message" | "approval", ...}` with names and
 //!   short targets only, never the prompt or the transcript.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -38,8 +42,9 @@ use serde_json::{Value, json};
 use super::connector::ConnectorRegistry;
 use super::declaration::{self, Declarations};
 use super::event::{Event, Status, TaskResult};
-use super::policy::{self, Budget, Level, Policy, Refusal};
-use super::{Availability, Cancel, Mode, ProviderRegistry, Repository, Scope, Task};
+use super::integration::{self, ConnectorEntry};
+use super::policy::{self, Budget, Gate, Level, Policy, Refusal};
+use super::{Availability, Cancel, Mode, ProviderRegistry, Repository, Scope, Task, ToolClass};
 
 pub const EXEC: &str = "agent:exec";
 pub const EXEC_RESULT: &str = "agent:exec.result";
@@ -64,8 +69,15 @@ pub fn config_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config").join("brokspace"))
 }
 
+/// What `agent-exec.json` holds.
+pub struct Config {
+    pub providers: Declarations,
+    /// Integrations installed with `brok integration`, switched on for agents.
+    pub connectors: BTreeMap<String, ConnectorEntry>,
+}
+
 /// Reads the declarations from `dir`. `Ok(None)` when there is no file.
-pub fn load(dir: &Path) -> Result<Option<Declarations>, String> {
+pub fn load(dir: &Path) -> Result<Option<Config>, String> {
     let path = dir.join(CONFIG_FILE);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -74,10 +86,17 @@ pub fn load(dir: &Path) -> Result<Option<Declarations>, String> {
     };
     let value: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     let Some(object) = value.as_object() else { return Err(format!("{}: expected an object", path.display())) };
-    if let Some(unknown) = object.keys().find(|key| *key != "providers") {
+    if let Some(unknown) = object.keys().find(|key| *key != "providers" && *key != "connectors") {
         return Err(format!("{}: unknown key `{unknown}`", path.display()));
     }
-    Declarations::from_value(object.get("providers").unwrap_or(&json!({}))).map(Some)
+    let providers = Declarations::from_value(object.get("providers").unwrap_or(&json!({})))?;
+    let connectors = match object.get("connectors") {
+        None => BTreeMap::new(),
+        Some(value) => {
+            serde_json::from_value(value.clone()).map_err(|e| format!("{}: connectors: {e}", path.display()))?
+        }
+    };
+    Ok(Some(Config { providers, connectors }))
 }
 
 /// What the agent runs tasks with.
@@ -91,15 +110,15 @@ pub struct Service {
 impl Service {
     /// `None` when nothing is switched on: the agent then does not listen.
     pub fn from_config(dir: Option<&Path>, root: &Path, members: Vec<(String, PathBuf)>) -> Option<Service> {
-        let declarations = match dir.map(load) {
-            Some(Ok(Some(declarations))) => declarations,
+        let config = match dir.map(load) {
+            Some(Ok(Some(config))) => config,
             Some(Err(e)) => {
                 tracing::warn!("agent-execution providers disabled: {e}");
                 return None;
             }
             _ => return None,
         };
-        let built = declaration::build(&declarations, root);
+        let built = declaration::build(&config.providers, root);
         for (name, why) in &built.skipped {
             tracing::warn!(provider = %name, "agent-execution provider skipped: {why}");
         }
@@ -107,7 +126,17 @@ impl Service {
             return None;
         }
         tracing::info!(providers = ?built.registry.ids(), "agent-execution providers ready");
-        Some(Service::new(built.registry, root.to_path_buf(), members))
+        let mut service = Service::new(built.registry, root.to_path_buf(), members);
+        let (connectors, skipped) = integration::connectors(&config.connectors, root);
+        for (name, why) in skipped {
+            tracing::warn!(connector = %name, "integration not handed to agents: {why}");
+        }
+        for connector in connectors {
+            if let Err(why) = service.connectors.register(Arc::new(connector)) {
+                tracing::warn!("integration not handed to agents: {why}");
+            }
+        }
+        Some(service)
     }
 
     pub fn new(registry: ProviderRegistry, root: PathBuf, members: Vec<(String, PathBuf)>) -> Service {
@@ -218,6 +247,18 @@ impl Service {
             Scope { workspace: request.workspace.clone().unwrap_or_else(|| LOCAL_WORKSPACE.into()), repositories };
         let mut policy = Policy::read_only(level, scope);
         policy.mode = mode;
+        if !request.connectors.is_empty() {
+            policy.allowed_tools.insert(ToolClass::Connector);
+            policy.connectors = request.connectors.clone();
+        }
+        for gate in &request.approved {
+            // Only the connector gate can be approved through the bus: writes,
+            // commands and the network stay out of reach of a request.
+            match gate.as_str() {
+                "connector" => policy.approved.insert(Gate::Connector),
+                other => return Err(("invalid", format!("`{other}` cannot be approved in a request"))),
+            };
+        }
         policy.accept_advisory_scope = request.accept_advisory_scope;
         if let Some(seconds) = request.wall_seconds {
             policy.budget = Budget { wall: Duration::from_secs(seconds), ..Budget::default() };
@@ -248,6 +289,12 @@ struct ExecRequest {
     accept_advisory_scope: bool,
     wall_seconds: Option<u64>,
     model: Option<String>,
+    /// Ids of connectors (installed integrations) to hand to the agent.
+    #[serde(default)]
+    connectors: Vec<String>,
+    /// Approvals the user gave for this task: only `connector`.
+    #[serde(default)]
+    approved: Vec<String>,
 }
 
 fn refused(task_id: Option<&str>, code: &str, reason: &str) -> Value {

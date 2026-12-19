@@ -318,6 +318,21 @@ impl Dialect for Claude {
         }
         args.push("--tools".into());
         args.push(Self::tool_names(authorized).into());
+        // Connectors: their servers only (`--strict-mcp-config` drops every
+        // other), and only their read-only tools are allowed; in `dontAsk`
+        // mode every other tool is denied.
+        if !authorized.connectors().is_empty() {
+            let servers: serde_json::Map<String, Value> =
+                authorized.connectors().iter().map(|c| (c.id.clone(), c.server.clone())).collect();
+            let config = serde_json::json!({ "mcpServers": servers });
+            args.push(format!("--mcp-config={config}").into());
+            let allowed: Vec<String> = authorized
+                .connectors()
+                .iter()
+                .flat_map(|c| c.tools.iter().map(move |tool| format!("mcp__{}__{tool}", c.id)))
+                .collect();
+            args.push(format!("--allowedTools={}", allowed.join(",")).into());
+        }
         if let Some(session) = &authorized.task().resume {
             args.push("--resume".into());
             args.push(session.into());
@@ -457,8 +472,18 @@ pub fn claude(program: PathBuf, env_pass: Vec<String>, allow_untested_version: b
         version_args: vec!["--version".into()],
         minimum: Some(CLAUDE_MINIMUM),
         allow_untested_version,
-        // Its own permission system confines the tools to the folders given.
-        capabilities: capabilities(&[ToolClass::Read, ToolClass::Search], true, true, true, ScopeSupport::Enforced),
+        // Its own permission system confines the tools to the folders given,
+        // and takes the read-only tools of connectors.
+        capabilities: Capabilities {
+            connectors: true,
+            ..capabilities(
+                &[ToolClass::Read, ToolClass::Search, ToolClass::Connector],
+                true,
+                true,
+                true,
+                ScopeSupport::Enforced,
+            )
+        },
         dialect: Box::new(Claude),
         env_pass,
         folder: None,

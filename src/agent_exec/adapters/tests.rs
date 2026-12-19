@@ -556,3 +556,32 @@ async fn a_declared_text_program_is_confirmed_by_its_exit_code_only_and_says_so(
     let authorized = authorized_for(&provider, &read_only(repo.path()), &task());
     assert_eq!(provider.run(&authorized, &mut |_| {}, Cancel::never()).await.status, Status::Failed);
 }
+
+#[test]
+fn claude_gets_only_the_handed_connectors_and_their_read_only_tools() {
+    use crate::agent_exec::connector::{FakeConnector, ToolSpec};
+    let dir = tempfile::tempdir().unwrap();
+    let tool =
+        |name: &str, read_only| ToolSpec { name: name.into(), description: String::new(), read_only, network: true };
+    let mut registry = ConnectorRegistry::empty();
+    registry
+        .register(std::sync::Arc::new(FakeConnector {
+            id: "github".into(),
+            tools: vec![tool("search_issues", true), tool("create_issue", false)],
+            ready: true,
+        }))
+        .unwrap();
+    let provider = claude("/bin/claude".into(), Vec::new(), false);
+    let mut policy = read_only(dir.path());
+    policy.allowed_tools.insert(ToolClass::Connector);
+    policy.connectors = vec!["github".into()];
+    policy.approved.insert(Gate::Connector);
+    let authorized = authorize("claude", &provider.capabilities, &policy, &task(), &registry).unwrap();
+    let line = args(&Claude, &authorized);
+    assert!(line.contains(&"--allowedTools=mcp__github__search_issues".to_owned()), "{line:?}");
+    assert!(line.iter().any(|a| a.starts_with("--mcp-config=") && a.contains("\"github\"")), "{line:?}");
+    assert!(!line.join(" ").contains("create_issue"));
+    // Without connectors nothing MCP is passed.
+    let plain = args(&Claude, &authorized_for(&provider, &read_only(dir.path()), &task())).join(" ");
+    assert!(!plain.contains("--mcp-config=") && !plain.contains("allowedTools"));
+}

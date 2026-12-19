@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+
+- Agent execution: MCP integrations installed with `brok integration` can be handed to Claude Code runs (`connectors` in `agent-exec.json`, `connectors` and `approved: ["connector"]` in `agent:exec`). Only approved integrations that the user switches on are used, and only the tools the user lists in `read_only_tools` are allowed (#183).
+
 ## [0.14.0] - 2026-12-19
 
 ### Added
