@@ -75,3 +75,9 @@ Remaining, so the issue stays open: wiring (setting, `/work` caller, status on t
 - A newer agent can change its flags or events; the minimum version and the defensive parsers contain it, and an agent that stops confirming completion shows as `Unconfirmed`, not as success.
 - A recorded tool call of a class the policy did not allow fails the run after the fact: the agent's own limits are the first line, this is the second, and neither is a sandbox (a Codex run can read what the user can read).
 - Revisit the level table when brok#77 defines checkpoints in detail, and the network and connector gates when brok#87 defines connector trust.
+
+## Update 2026-12-19: Gemini CLI and Qwen Code (#183)
+
+- `kind: gemini` and `kind: qwen`, read-only and plan only, off by default. Both run headless with the prompt on stdin, `--output-format stream-json` and `--approval-mode plan` (the vendors' read-only mode). Gemini also gets `--extensions none`; Qwen gets `--safe-mode` (no hooks, extensions, MCP servers or context files), `--core-tools` limited to the allowed read/search tools and no chat recording.
+- Flags checked against `gemini --help` 0.74.1 and `qwen --help` 0.30.6 and the event shapes in their published bundles; no agent was run (no account on the test machine). The ignored real-run test is not yet run for them.
+- Scope is **advisory** for both (nothing outside the program confines the tools), so a policy must accept that by name, as for Codex. Gemini does not offer session resume: its `--resume` takes an index, not the reported session id.

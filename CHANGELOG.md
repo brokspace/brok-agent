@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+
+- Agent execution: Gemini CLI (`kind: gemini`) and Qwen Code (`kind: qwen`) providers in `agent-exec.json`, read-only and plan only, both run in the agent's own `plan` approval mode with advisory scope; off unless enabled (#183).
+
 ## [0.14.0] - 2026-12-19
 
 ### Added

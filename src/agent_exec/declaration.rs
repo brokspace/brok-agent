@@ -6,9 +6,9 @@
 //! agent_exec:
 //!   providers:
 //!     claude:
-//!       kind: claude          # claude | codex | command
+//!       kind: claude          # claude | codex | gemini | qwen | command
 //!       enabled: true         # off unless set: a declared provider is not even probed
-//!       path: /usr/local/bin/claude   # optional for claude and codex: PATH is searched
+//!       path: /usr/local/bin/claude   # optional except for command: PATH is searched
 //!       env_pass: [ANTHROPIC_API_KEY] # names only; the environment is otherwise clean
 //!     reviewer:
 //!       kind: command
@@ -42,6 +42,8 @@ use super::{Mode, ProviderRegistry, ScopeSupport, ToolClass};
 enum Kind {
     Claude,
     Codex,
+    Gemini,
+    Qwen,
     Command,
 }
 
@@ -192,6 +194,8 @@ fn name_of(kind: Kind) -> &'static str {
     match kind {
         Kind::Claude => "claude",
         Kind::Codex => "codex",
+        Kind::Gemini => "gemini",
+        Kind::Qwen => "qwen",
         Kind::Command => "command",
     }
 }
@@ -205,6 +209,8 @@ pub fn build(declarations: &Declarations, workspace: &Path) -> Built {
         let provider = program(entry, workspace).and_then(|program| match entry.kind {
             Kind::Claude => Ok(adapters::claude(program, entry.env_pass.clone(), entry.allow_untested_version)),
             Kind::Codex => Ok(adapters::codex(program, entry.env_pass.clone(), entry.allow_untested_version)),
+            Kind::Gemini => Ok(adapters::gemini(program, entry.env_pass.clone(), entry.allow_untested_version)),
+            Kind::Qwen => Ok(adapters::qwen(program, entry.env_pass.clone(), entry.allow_untested_version)),
             Kind::Command => {
                 template(entry).and_then(|template| adapters::command(name, program, template, entry.env_pass.clone()))
             }
@@ -247,7 +253,7 @@ mod tests {
     fn unknown_keys_bad_names_and_secret_looking_variables_are_refused() {
         assert!(parse(json!({ "claude": { "kind": "claude", "enable": true } })).is_err(), "a typo is an error");
         assert!(parse(json!({ "Claude": { "kind": "claude" } })).is_err());
-        assert!(parse(json!({ "x": { "kind": "gemini" } })).is_err());
+        assert!(parse(json!({ "x": { "kind": "aider" } })).is_err());
         assert!(parse(json!({ "x": { "kind": "claude", "env_pass": ["BROK_TOKEN"] } })).is_err());
         assert!(
             parse(json!({ "x": { "kind": "claude", "env_pass": ["ANTHROPIC_API_KEY=sk-123"] } })).is_err(),
