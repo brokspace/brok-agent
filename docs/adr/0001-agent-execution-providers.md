@@ -62,6 +62,14 @@ Coding agents call Brokspace today (`brok mcp`, brok ADR 0006). Brokspace asking
 
 Remaining, so the issue stays open: wiring (setting, `/work` caller, status on the bus), a verification run of each adapter against a real agent, `plan` and `edit` modes, the Meta Workspace id from brok#108, connectors when brok#87 lands, moving the contract to `brok-sdk`.
 
+### Update 2026-12-18 (wiring, verification, plan mode)
+
+- **Wired, opt-in.** Providers are declared only in the user's own `agent-exec.json` in the brokspace config folder (`$BROK_CONFIG_DIR`, else `$XDG_CONFIG_HOME/brokspace`, else `~/.config/brokspace`), never in a repository's `brok.yml`. With no file or nothing enabled the agent does not even subscribe. When on: `agent:exec.list` → `agent:exec.listed` (detect results), `agent:exec` → `agent:exec.result` (the `TaskResult`, or `status: "refused"` with a code), and progress on `agent:exec.event` (task started/finished, tool, message and approval steps: names and short targets, never the prompt). Repositories are ids (`workspace`, or a Meta Workspace member brok announced), never paths. `src/agent_exec/service.rs`.
+- **`plan` mode** for Claude Code and Codex: the same read-only flags and tools, plus an instruction to answer with a plan. **`edit` stays refused** (conservative: writes need the approval flow of brok#152, whose brok side is `--allow-writes`; no adapter runs an agent with write tools).
+- **Verified against real agents** on 2026-12-18 with the ignored test `real_agent_read_only_run` (`BROK_AGENT_EXEC_REAL=claude|codex`): Claude Code 2.1.353 and Codex 0.169.0, read-only and plan, both `completed` with `ProviderReported`, one read tool call, nothing written in the repository.
+- **Meta Workspace id**: still opaque; the caller passes `workspace`, default `local`, until brok#108 is final.
+- Still open: the `/work` caller in brok (brok#77), connectors via `brok integration` (brok#87), moving the contract to `brok-sdk` (not needed until a shard implements a provider), other agents (Gemini CLI, Qwen Code).
+
 ## Consequences
 
 - A newer agent can change its flags or events; the minimum version and the defensive parsers contain it, and an agent that stops confirming completion shows as `Unconfirmed`, not as success.
