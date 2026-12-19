@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+
+- Agent-execution providers are wired to the bus, opt-in: providers declared and enabled in the user's own `agent-exec.json` (brokspace config folder; never `brok.yml`) answer `agent:exec.list` and `agent:exec` (read-only or the new `plan` mode; `edit` is refused) with the task result, and publish progress on `agent:exec.event`. Without that file nothing changes, not even the subscriptions. Claude Code 2.1.353 and Codex 0.169.0 were verified with a real read-only and plan run ([#28](https://github.com/brokspace/brok-agent/issues/28), [ADR 0001](docs/adr/0001-agent-execution-providers.md)).
+
 ## [0.13.1] - 2026-12-13
 
 ### Changed

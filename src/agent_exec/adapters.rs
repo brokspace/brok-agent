@@ -240,7 +240,8 @@ fn capabilities(
 ) -> Capabilities {
     Capabilities {
         contract: CONTRACT_VERSION,
-        modes: BTreeSet::from([Mode::ReadOnly]),
+        // Plan runs with the same read-only limits: only the instruction differs.
+        modes: BTreeSet::from([Mode::ReadOnly, Mode::Plan]),
         tools: tools.iter().copied().collect(),
         structured_output: structured,
         session_resume: resume,

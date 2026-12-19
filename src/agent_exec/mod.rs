@@ -7,11 +7,10 @@
 //! ([`crate::provider`]) and from a tool connector (an MCP "integration" a
 //! Hub shard brings, [`connector`]).
 //!
-//! Nothing here is wired into the agent: no setting turns it on yet, no event
-//! on the bus starts it, and `agent:ask`, runs and reviews behave exactly as
-//! before. The `/work` lifecycle (brokspace/brok#77) is the caller it is built
-//! for; until it exists the module is exercised by its tests only, which use
-//! fake programs and never start a real agent.
+//! Wired to the bus by [`service`], and only when the user enabled a provider
+//! in their own `agent-exec.json`; otherwise `agent:ask`, runs and reviews
+//! behave exactly as before. The `/work` lifecycle (brokspace/brok#77) is the
+//! caller it is built for.
 //!
 //! The rules every provider lives under:
 //!
@@ -49,6 +48,7 @@ pub mod declaration;
 pub mod event;
 pub mod policy;
 mod runner;
+pub mod service;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;

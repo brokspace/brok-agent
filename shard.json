@@ -35,13 +35,16 @@
   },
   "subscribes_to": [
     "agent:ask",
-    "agent:run"
+    "agent:run",
+    "agent:exec",
+    "agent:exec.list"
   ],
   "publishes_to": [
     "file:changed",
     "review:result",
     "agent:ask.*",
     "agent:run.*",
+    "agent:exec.*",
     "index:search",
     "index:pack"
   ],

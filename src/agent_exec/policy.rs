@@ -252,6 +252,11 @@ impl Authorized {
         } else {
             "You may change files inside the scope only.\n"
         });
+        if policy.mode == Mode::Plan {
+            text.push_str(
+                "Answer with a numbered plan of the changes you would make, file by file; make none of them.\n",
+            );
+        }
         text.push_str(&format!("Meta Workspace: {}. Work only in these repositories:\n", policy.scope.workspace));
         for repository in &policy.scope.repositories {
             text.push_str(&format!("- {}: {}\n", repository.id, repository.path.display()));
