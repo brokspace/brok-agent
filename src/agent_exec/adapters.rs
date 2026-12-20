@@ -758,10 +758,17 @@ impl Dialect for Codex {
             ] {
                 args.extend(["-c".to_owned(), setting.to_owned()]);
             }
-            for repository in authorized.repositories() {
-                args.push("--add-dir".into());
-                args.push(repository.path.display().to_string());
-            }
+        }
+        // The repositories are part of the agent's workspace in every mode.
+        // Without them a run can decide a repository is "outside the
+        // workspace" and answer without reading it (seen in a real plan run,
+        // 2026-12-19). Under `--sandbox read-only` they stay read-only
+        // (checked against codex 0.169.0: a write there fails); in edit mode
+        // they are the writable worktrees. The agent still starts in its empty
+        // folder, so a repository's own settings do not apply.
+        for repository in authorized.repositories() {
+            args.push("--add-dir".into());
+            args.push(repository.path.display().to_string());
         }
         // Connectors: `--ignore-user-config` keeps the user's own servers out,
         // `enabled_tools` exposes only the read-only tools, and `approve` lets

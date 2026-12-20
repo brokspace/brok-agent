@@ -687,7 +687,16 @@ fn edit_mode_is_off_unless_turned_on_and_then_writes_only_inside_the_repositorie
     assert_eq!(codex_args.last().unwrap(), "-");
     // A read-only run of the same provider stays read-only.
     let read = args(&Codex, &authorized_for(&provider, &read_only(dir.path()), &task()));
-    assert!(read.windows(2).any(|w| w == ["--sandbox", "read-only"]) && !read.contains(&"--add-dir".to_owned()));
+    assert!(read.windows(2).any(|w| w == ["--sandbox", "read-only"]), "{read:?}");
+    // Regression (#194): read-only and plan runs name the repositories too, or
+    // Codex may call them outside its workspace and not read them.
+    assert!(read.windows(2).any(|w| w == ["--add-dir", folder.as_str()]), "{read:?}");
+    let mut plan = read_only(dir.path());
+    plan.mode = Mode::Plan;
+    let plan = args(&Codex, &authorized_for(&provider, &plan, &task()));
+    assert!(plan.windows(2).any(|w| w == ["--sandbox", "read-only"]), "{plan:?}");
+    assert!(plan.windows(2).any(|w| w == ["--add-dir", folder.as_str()]), "{plan:?}");
+    assert!(!plan.iter().any(|a| a.contains("workspace-write")), "{plan:?}");
 }
 
 /// A connector registry with `github` (one read-only tool, one write tool)
