@@ -689,3 +689,165 @@ fn edit_mode_is_off_unless_turned_on_and_then_writes_only_inside_the_repositorie
     let read = args(&Codex, &authorized_for(&provider, &read_only(dir.path()), &task()));
     assert!(read.windows(2).any(|w| w == ["--sandbox", "read-only"]) && !read.contains(&"--add-dir".to_owned()));
 }
+
+/// A connector registry with `github` (one read-only tool, one write tool)
+/// served as `server`, and an authorization for `provider` that hands it.
+fn with_connector(provider: &CliProvider, dir: &Path, server: Value) -> Result<Authorized, Refusal> {
+    use crate::agent_exec::connector::{ConnectorAvailability, ToolConnector, ToolInvocation, ToolOutput, ToolSpec};
+    struct Served(Value);
+    impl ToolConnector for Served {
+        fn id(&self) -> &str {
+            "github"
+        }
+        fn kind(&self) -> crate::agent_exec::connector::ConnectorKind {
+            crate::agent_exec::connector::ConnectorKind::Mcp
+        }
+        fn tools(&self) -> Vec<ToolSpec> {
+            let tool = |name: &str, read_only| ToolSpec {
+                name: name.into(),
+                description: String::new(),
+                read_only,
+                network: true,
+            };
+            vec![tool("search_issues", true), tool("create_issue", false)]
+        }
+        fn required_secrets(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn availability(&self) -> BoxFuture<'_, ConnectorAvailability> {
+            Box::pin(async { ConnectorAvailability::Ready })
+        }
+        fn mcp_server(&self) -> Option<Value> {
+            Some(self.0.clone())
+        }
+        fn invoke<'a>(
+            &'a self,
+            _call: &'a ToolInvocation,
+        ) -> BoxFuture<'a, Result<ToolOutput, crate::agent_exec::connector::ConnectorError>> {
+            unreachable!()
+        }
+    }
+    let mut registry = ConnectorRegistry::empty();
+    registry.register(std::sync::Arc::new(Served(server))).unwrap();
+    let mut policy = read_only(dir);
+    policy.allowed_tools.insert(ToolClass::Connector);
+    policy.connectors = vec!["github".into()];
+    policy.approved.insert(Gate::Connector);
+    authorize(provider.id(), &provider.capabilities, &policy, &task(), &registry)
+}
+
+fn stdio() -> Value {
+    serde_json::json!({ "type": "stdio", "command": "/usr/bin/brok", "args": ["-C", "/w", "integration", "exec", "github"] })
+}
+
+fn remote(kind: &str, token: bool) -> Value {
+    let mut server = serde_json::json!({ "type": kind, "url": "https://mcp.example.com/mcp" });
+    if token {
+        server["headers"] = serde_json::json!({ "Authorization": "Bearer ${GH_TOKEN}" });
+    }
+    server
+}
+
+#[test]
+fn codex_gets_the_handed_servers_with_only_their_read_only_tools_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = codex("/bin/codex".into(), Vec::new(), false);
+    assert!(provider.capabilities.connectors);
+    let authorized = with_connector(&provider, dir.path(), stdio()).unwrap();
+    let line = args(&Codex, &authorized);
+    for setting in [
+        r#"mcp_servers.github.command="/usr/bin/brok""#,
+        r#"mcp_servers.github.args=["-C","/w","integration","exec","github"]"#,
+        r#"mcp_servers.github.enabled_tools=["search_issues"]"#,
+        r#"mcp_servers.github.default_tools_approval_mode="approve""#,
+    ] {
+        let at = line.iter().position(|a| a == setting).unwrap_or_else(|| panic!("{setting} in {line:?}"));
+        assert_eq!(line[at - 1], "-c");
+    }
+    assert!(line.contains(&"--ignore-user-config".to_owned()), "the user's own servers stay out");
+    assert!(!line.join(" ").contains("create_issue"));
+    assert_eq!(line.last().unwrap(), "-", "the prompt still comes from stdin");
+    assert!(Codex.check_connectors(&authorized).is_ok());
+
+    let http = with_connector(&provider, dir.path(), remote("http", true)).unwrap();
+    let line = args(&Codex, &http);
+    assert!(line.contains(&r#"mcp_servers.github.url="https://mcp.example.com/mcp""#.to_owned()), "{line:?}");
+    assert!(line.contains(&r#"mcp_servers.github.bearer_token_env_var="GH_TOKEN""#.to_owned()), "{line:?}");
+    let sse = with_connector(&provider, dir.path(), remote("sse", false)).unwrap();
+    assert!(Codex.check_connectors(&sse).unwrap_err().contains("SSE"));
+    // Without connectors nothing MCP is passed.
+    let plain = args(&Codex, &authorized_for(&provider, &read_only(dir.path()), &task())).join(" ");
+    assert!(!plain.contains("mcp_servers"));
+}
+
+#[test]
+fn gemini_reads_the_handed_servers_from_a_run_settings_file_and_allows_only_their_read_only_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = gemini("/bin/gemini".into(), Vec::new(), false);
+    let authorized = with_connector(&provider, dir.path(), stdio()).unwrap();
+    let line = args(&Gemini, &authorized);
+    assert!(line.contains(&"--allowed-mcp-server-names=github".to_owned()), "{line:?}");
+    assert!(line.contains(&"--allowed-tools=mcp_github_search_issues".to_owned()), "{line:?}");
+    assert!(line.windows(2).any(|w| w == ["--approval-mode", "plan"]), "plan mode denies every other tool");
+    let run = tempfile::tempdir().unwrap();
+    let env = Gemini.prepare(&authorized, run.path()).unwrap();
+    assert_eq!(env[0].0, "GEMINI_CLI_SYSTEM_DEFAULTS_PATH");
+    let settings: Value = serde_json::from_str(&std::fs::read_to_string(&env[0].1).unwrap()).unwrap();
+    assert_eq!(
+        settings,
+        serde_json::json!({ "mcpServers": { "github": {
+            "command": "/usr/bin/brok", "args": ["-C", "/w", "integration", "exec", "github"],
+            "trust": false, "includeTools": ["search_issues"] } } })
+    );
+    let http = with_connector(&provider, dir.path(), remote("http", false)).unwrap();
+    assert!(Gemini.check_connectors(&http).is_ok());
+    assert_eq!(json_servers(&http)["github"]["httpUrl"], "https://mcp.example.com/mcp");
+    let token = with_connector(&provider, dir.path(), remote("http", true)).unwrap();
+    assert!(Gemini.check_connectors(&token).unwrap_err().contains("token"));
+    assert_eq!(gemini_class("mcp_github_search_issues"), ToolClass::Connector);
+}
+
+#[test]
+fn qwen_takes_the_handed_servers_on_the_command_line_and_allows_only_their_read_only_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = qwen("/bin/qwen".into(), Vec::new(), false);
+    let authorized = with_connector(&provider, dir.path(), stdio()).unwrap();
+    let line = args(&Qwen, &authorized);
+    assert!(line.contains(&"--safe-mode".to_owned()), "settings servers stay out");
+    let config = line.iter().find_map(|a| a.strip_prefix("--mcp-config=")).expect("an --mcp-config");
+    let config: Value = serde_json::from_str(config).unwrap();
+    assert_eq!(config["mcpServers"]["github"]["includeTools"], serde_json::json!(["search_issues"]));
+    assert_eq!(config["mcpServers"]["github"]["trust"], false);
+    assert!(line.contains(&"--allowed-mcp-server-names=github".to_owned()), "{line:?}");
+    assert!(line.contains(&"--allowed-tools=mcp__github__search_issues".to_owned()), "{line:?}");
+    assert!(
+        line.contains(&"--core-tools=read_file,grep_search,glob,list_directory,mcp__github__search_issues".to_owned()),
+        "{line:?}"
+    );
+    assert!(!line.join(" ").contains("create_issue"));
+    let token = with_connector(&provider, dir.path(), remote("sse", true)).unwrap();
+    assert!(Qwen.check_connectors(&token).is_err());
+}
+
+#[tokio::test]
+async fn a_run_with_connectors_gets_its_own_folder_which_is_removed_after() {
+    let tools = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    // A fake Gemini CLI that prints the settings file it was pointed at.
+    let program = script(
+        tools.path(),
+        "gemini",
+        r#"case "$1" in --version) echo 0.74.1; exit 0;; esac
+cat >/dev/null
+printf '{"type":"init","session_id":"s"}\n'
+printf '{"type":"message","role":"assistant","content":"%s"}\n' "$(test -f "$GEMINI_CLI_SYSTEM_DEFAULTS_PATH" && echo seen)"
+printf '{"type":"result","status":"success","stats":{}}\n'"#,
+    );
+    let provider = gemini(program, Vec::new(), false).in_folder(cwd.path().to_path_buf());
+    let authorized = with_connector(&provider, dir.path(), stdio()).unwrap();
+    let result = provider.run(&authorized, &mut |_| {}, Cancel::never()).await;
+    assert_eq!(result.status, Status::Completed, "{result:?}");
+    assert_eq!(result.summary.as_deref(), Some("seen"));
+    assert_eq!(std::fs::read_dir(cwd.path()).unwrap().count(), 0, "the run folder is removed");
+}

@@ -102,4 +102,18 @@ The maintainer asked for `edit` mode on 2026-12-19. Decision:
 - **Read-only by default.** The registry's tool list says nothing about what a tool changes, so a tool is read-only only when the user lists it in `read_only_tools`. Only those tools are handed over. Write tools would need edit mode, which stays refused.
 - Servers are given the way `brok setup agents` writes them: stdio through `brok -C <workspace> integration exec <name>` (approval checked again, secrets resolved at start), remote by URL with `Bearer ${VAR}`. `VAR` must be in the provider's `env_pass`. Needs `token_env` in `list --json` (brok 0.36+); without it the remote server gets no header.
 - Claude Code reports `connectors: true`: `--mcp-config` with only these servers (with `--strict-mcp-config`) and `--allowedTools` with only `mcp__<id>__<tool>` for the read-only tools; `dontAsk` denies the rest. Codex, Gemini CLI and Qwen Code stay `connectors: false`.
-- A request asks with `connectors: [ids]`. The connector gate is approved with `approved: ["connector"]`, the only gate a request can approve.
+- A request asks with `connectors: [ids]`.
+
+### Update 2026-12-19: connectors for Codex, Gemini CLI and Qwen Code (#194)
+
+All four built-in adapters now report `connectors: true`. Each uses the agent's own MCP configuration and its own per-tool allowlist, so a tool not in `read_only_tools` is neither exposed nor allowed. Checked against `codex-cli 0.169.0` (its `-c` overrides were parsed with `codex mcp get --json`, no model call) and the published npm bundles of `@google/gemini-cli` 0.74.1 and `@qwen-code/qwen-code` 0.30.6 (fetched with `npm pack`, no install script run). No agent was run with a connector.
+
+| Agent | Servers | Only the read-only tools | Everything else |
+|---|---|---|---|
+| Codex | `-c mcp_servers.<id>.command/args` (stdio) or `.url` + `.bearer_token_env_var` (streamable HTTP); `--ignore-user-config` keeps the user's own servers out | `enabled_tools=[...]`, `default_tools_approval_mode="approve"` | not exposed; `approval_policy=never` |
+| Gemini CLI | a settings file of the run, `GEMINI_CLI_SYSTEM_DEFAULTS_PATH` (the lowest layer: an administrator's system settings still win), `mcpServers` with `includeTools` and `trust: false`; `--allowed-mcp-server-names=<ids>` | `--allowed-tools=mcp_<id>_<tool>,...` (a user-tier allow rule, which applies in plan mode) | plan mode's catch-all deny |
+| Qwen Code | `--mcp-config=<json>` (`includeTools`, `trust: false`); `--safe-mode` drops every server from settings and keeps only these; `--allowed-mcp-server-names=<ids>` | `--allowed-tools=mcp__<id>__<tool>,...` (an allowed tool runs before the plan-mode check), also in `--core-tools` | needs a confirmation, which plan mode blocks |
+
+- The run folder of a run with connectors is `run-<pid>-<n>` under the agent's empty folder, so concurrent runs do not share a settings file; it is removed after the run.
+- Limits: Codex takes no SSE server; Gemini CLI and Qwen Code are not given a remote server that needs a token header (neither is documented to expand `${VAR}` in a header the way Claude Code does), so such a run is `unavailable` with the reason. Stdio integrations go through `brok integration exec`, which resolves the secret itself. Gemini CLI marks `--allowed-tools` as deprecated before its 1.0; when it goes, this adapter moves to a policy file (`--policy`).
+- A same-named server in the user's own Gemini settings would replace the run's entry (settings merge by key); the allowlist above still limits the tools to the read-only names. The connector gate is approved with `approved: ["connector"]`, the only gate a request can approve.
