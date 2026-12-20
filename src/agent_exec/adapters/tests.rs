@@ -100,7 +100,7 @@ fn claude_refuses_what_it_does_not_offer() {
     policy.mode = Mode::Plan;
     let planned = authorized_for(&provider, &policy, &task());
     assert!(
-        planned.prompt().contains("numbered plan")
+        plan_prompt(&planned).contains("numbered plan")
             && args(&Claude, &planned).join(" ").contains("--tools Read,Grep,Glob")
     );
     policy.mode = Mode::ReadOnly;
@@ -859,4 +859,17 @@ printf '{"type":"result","status":"success","stats":{}}\n'"#,
     assert_eq!(result.status, Status::Completed, "{result:?}");
     assert_eq!(result.summary.as_deref(), Some("seen"));
     assert_eq!(std::fs::read_dir(cwd.path()).unwrap().count(), 0, "the run folder is removed");
+}
+
+#[test]
+fn a_plan_prompt_says_reading_is_allowed() {
+    // Regression (#194): a real Codex plan run answered without reading.
+    let dir = tempfile::tempdir().unwrap();
+    let provider = codex(PathBuf::from("/x"), Vec::new(), false);
+    let mut plan = read_only(dir.path());
+    plan.mode = Mode::Plan;
+    let prompt = plan_prompt(&authorized_for(&provider, &plan, &task()));
+    assert!(prompt.contains("Read and search the repositories") && prompt.contains("numbered plan"), "{prompt}");
+    let read = plan_prompt(&authorized_for(&provider, &read_only(dir.path()), &task()));
+    assert!(!read.contains("numbered plan"), "{read}");
 }
