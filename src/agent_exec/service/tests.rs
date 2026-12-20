@@ -115,6 +115,10 @@ async fn real_agent_read_only_run() {
         });
         let (reply, events) = run(&service, request).await;
         println!("{mode}: {reply}\nevents: {}", events.len());
+        assert_eq!(reply["status"], "completed", "{mode}: {reply}");
+        // It must have read the file, not answered from outside the scope.
+        assert!(!reply["tool_calls"].as_array().unwrap().is_empty(), "{mode}: no tool call: {reply}");
+        assert!(reply["summary"].as_str().unwrap_or_default().contains('3'), "{mode}: {reply}");
         assert!(repo.path().join("retry.txt").exists() && std::fs::read_dir(repo.path()).unwrap().count() == 1);
     }
 }

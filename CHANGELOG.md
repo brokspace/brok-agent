@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Fixed
+
+- Agent execution: Codex plan runs could answer that the repository was outside their workspace without reading it. Codex now gets each repository with `--add-dir` in every mode (still read-only under `--sandbox read-only`), and plan prompts say reading is allowed. Verified with real Codex 0.169.0 and Claude Code 2.1.353 read-only and plan runs; the ignored real-agent test now fails when an agent answers without a tool call (#194).
+
 ### Added
 
 - Agent execution: `edit` mode, approval first and off by default (`edit: true` per provider in `agent-exec.json`; Claude Code, Codex and command providers). The agent edits isolated git worktrees, never the user's checkout; a completed run publishes a diff preview as `tool` and `approval_required` events (brok's `--allow-writes` shapes), and only `agent:exec.approval` with `approve` commits the changes to a new branch `brok/exec/<task id>`. Connector tools that write need a per-tool approval (`approved_tools`). The ignored real-agent test now takes `gemini` and `qwen` too (#194).

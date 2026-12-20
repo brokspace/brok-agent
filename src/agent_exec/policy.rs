@@ -266,7 +266,8 @@ impl Authorized {
         });
         if policy.mode == Mode::Plan {
             text.push_str(
-                "Answer with a numbered plan of the changes you would make, file by file; make none of them.\n",
+                "Read and search the repositories below as much as you need (that is allowed and expected), \
+                 then answer with a numbered plan of the changes you would make, file by file; make none of them.\n",
             );
         }
         text.push_str(&format!("Meta Workspace: {}. Work only in these repositories:\n", policy.scope.workspace));
@@ -654,5 +655,13 @@ pub(crate) mod tests {
         assert!(prompt.contains("Mode: read-only") && prompt.contains("Meta Workspace: meta-1"), "{prompt}");
         assert!(prompt.contains("- api: ") && prompt.contains("(copilot)"), "{prompt}");
         assert!(!prompt.contains("sk-abcdefghijklmnopqrstuvwxyz123456"), "{prompt}");
+        // Regression (#194): a plan run is told it may read, or Codex answered
+        // without reading the repository.
+        let mut plan = policy.clone();
+        plan.mode = Mode::Plan;
+        let mut caps = capabilities();
+        caps.modes.insert(Mode::Plan);
+        let prompt = authorize("fake", &caps, &plan, &task(), &ConnectorRegistry::empty()).unwrap().prompt();
+        assert!(prompt.contains("Read and search the repositories") && prompt.contains("numbered plan"), "{prompt}");
     }
 }
