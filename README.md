@@ -424,8 +424,8 @@ declare) to do one bounded task inside named repositories
 It is **not wired**: no setting turns it on, no event starts it, and questions, runs and reviews behave exactly
 as before. It is the part `/work` ([brok#77](https://github.com/brokspace/brok/issues/77)) will call.
 
-- A run needs a policy envelope: level (default, guided, copilot, autonomous), mode (only `read-only` is offered
-  by the adapters), repositories of one Meta Workspace, allowed tool classes, a time, output and optional token
+- A run needs a policy envelope: level (default, guided, copilot, autonomous), mode (`read-only`, `plan`, or
+  `edit` where you turned it on), repositories of one Meta Workspace, allowed tool classes, a time, output and optional token
   budget, and the approvals already given. A level never grants a permission; writes, commands, network and
   connector tools need an approval, and a destructive action is never approved in advance.
 - A request the agent cannot honour is refused, not changed. Codex only gets told which repositories to use, so
@@ -435,6 +435,13 @@ as before. It is the part `/work` ([brok#77](https://github.com/brokspace/brok/i
   not the transcript.
 - The agent starts in an empty folder with a cleared environment: only the variable **names** you declare are
   passed, never repository settings.
+- `edit` mode is off unless you set `edit: true` on a Claude Code, Codex or command provider in
+  `agent-exec.json`. The agent then works in an isolated git worktree of each repository (committed state, in
+  your cache folder), never in your checkout. Its changes come back as a diff preview (`tool` and
+  `approval_required` events, the shapes of `brok --allow-writes`), and nothing is applied until an
+  `agent:exec.approval` with `approve`: then they are committed to a new branch `brok/exec/<task id>`; your
+  working tree, index and `HEAD` are not touched. A connector tool that writes must also be approved by name
+  (`approved_tools: ["connector/tool"]`).
 - Tools from connector-type shards (MCP integrations, [brok#87](https://github.com/brokspace/brok/issues/87))
   have a slot (`ToolConnector`, an empty registry); no adapter takes them yet.
 
