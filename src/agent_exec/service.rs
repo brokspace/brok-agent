@@ -20,7 +20,7 @@
 //!   connectors?, approved?}`. `connectors` are ids of integrations switched
 //!   on under `connectors` in `agent-exec.json` (see [`integration`]); they
 //!   need `approved: ["connector"]` (or a level that proceeds) and a provider
-//!   that takes connectors (Claude Code).
+//!   that takes connectors (Claude Code, Codex, Gemini CLI, Qwen Code).
 //!   → reply `agent:exec.result` (see [`result_json`]). `mode` is `read-only`
 //!   (default), `plan` or `edit` (only for a provider with `edit: true`; see
 //!   below). `repositories` are ids: `workspace` (this workspace, the default)

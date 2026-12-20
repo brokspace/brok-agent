@@ -37,6 +37,10 @@
 //!
 //! Both run in a fresh, empty folder of their own; a file left there fails the
 //! run, since only the worktrees may change.
+//!
+//! Connectors (#194): every built-in adapter takes the read-only tools of the
+//! connectors it is handed, each through the agent's own MCP mechanism and its
+//! own per-tool allowlist (see the dialects and ADR 0001).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -95,6 +99,110 @@ pub(super) trait Dialect: Send + Sync {
     fn env_set(&self) -> Vec<(String, String)> {
         Vec::new()
     }
+
+    /// Refuses a run whose connectors this agent cannot be given safely.
+    fn check_connectors(&self, _authorized: &Authorized) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Writes the files a run with connectors needs into `dir`, a folder of
+    /// this run only, and returns the variables that point the agent at them.
+    fn prepare(&self, _authorized: &Authorized, _dir: &Path) -> Result<Vec<(String, String)>, String> {
+        Ok(Vec::new())
+    }
+}
+
+/// An MCP server entry of a connector, as [`super::connector::ToolConnector::mcp_server`] gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Server {
+    Stdio { command: String, args: Vec<String> },
+    Remote { sse: bool, url: String, token_env: Option<String> },
+}
+
+impl Server {
+    fn parse(value: &Value) -> Result<Server, String> {
+        let strings = |key: &str| -> Vec<String> {
+            value
+                .get(key)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        };
+        match text(value, "type") {
+            Some("stdio") => Ok(Server::Stdio {
+                command: text(value, "command").ok_or("a stdio server with no command")?.to_owned(),
+                args: strings("args"),
+            }),
+            Some(kind @ ("http" | "sse")) => {
+                let token_env = match value.pointer("/headers/Authorization").and_then(Value::as_str) {
+                    None => None,
+                    Some(header) => Some(
+                        header
+                            .strip_prefix("Bearer ${")
+                            .and_then(|rest| rest.strip_suffix('}'))
+                            .filter(|var| !var.is_empty() && var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+                            .ok_or("only a `Bearer ${VAR}` header can be passed on")?
+                            .to_owned(),
+                    ),
+                };
+                Ok(Server::Remote {
+                    sse: kind == "sse",
+                    url: text(value, "url").ok_or("a remote server with no URL")?.to_owned(),
+                    token_env,
+                })
+            }
+            _ => Err("an MCP server of an unknown type".into()),
+        }
+    }
+}
+
+/// A connector id usable as a key and in tool names.
+fn plain_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 48 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Shared check for agents that read MCP servers from a JSON settings shape
+/// (Gemini CLI, Qwen Code): ids usable in tool names, and no token header,
+/// because neither expands `${VAR}` in a header the way Claude Code does.
+fn check_json_connectors(authorized: &Authorized, agent: &str) -> Result<(), String> {
+    for connector in authorized.connectors() {
+        if !plain_id(&connector.id) {
+            return Err(format!("connector `{}`: {agent} needs an id of letters, digits, - and _", connector.id));
+        }
+        if let Server::Remote { token_env: Some(_), .. } =
+            Server::parse(&connector.server).map_err(|e| format!("connector `{}`: {e}", connector.id))?
+        {
+            return Err(format!(
+                "connector `{}` needs a token header, which {agent} cannot read from a variable: \
+                 use a stdio integration (`brok integration exec` resolves the secret)",
+                connector.id
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The `mcpServers` object of Gemini CLI and Qwen Code (the same format):
+/// each connector with only its read-only tools (`includeTools`), never trusted
+/// (`trust: false`, so no confirmation is skipped by the server's own setting).
+fn json_servers(authorized: &Authorized) -> serde_json::Map<String, Value> {
+    authorized
+        .connectors()
+        .iter()
+        .filter_map(|connector| {
+            let mut entry = match Server::parse(&connector.server).ok()? {
+                Server::Stdio { command, args } => serde_json::json!({ "command": command, "args": args }),
+                Server::Remote { sse: false, url, .. } => serde_json::json!({ "httpUrl": url }),
+                Server::Remote { sse: true, url, .. } => serde_json::json!({ "url": url }),
+            };
+            entry["trust"] = Value::Bool(false);
+            entry["includeTools"] = serde_json::json!(connector.tools);
+            Some((connector.id.clone(), entry))
+        })
+        .collect()
 }
 
 /// A provider that runs a program.
@@ -231,6 +339,9 @@ impl AgentProvider for CliProvider {
                 let why = format!("this authorization is for `{}`, not `{}`", authorized.provider(), self.id);
                 return recorder.finish(End::Unavailable(why), false, "");
             }
+            if let Err(why) = self.dialect.check_connectors(authorized) {
+                return recorder.finish(End::Unavailable(why), false, "");
+            }
             let edit = authorized.policy().mode == Mode::Edit;
             let folder = match self.check_program(authorized).and_then(|()| self.run_folder()) {
                 // An edit run gets a fresh folder of its own, checked after.
@@ -250,7 +361,26 @@ impl AgentProvider for CliProvider {
                 Ok(folder) => folder,
                 Err(why) => return recorder.finish(End::Unavailable(why), false, ""),
             };
-            let invocation = self.invocation(authorized, folder);
+            let mut invocation = self.invocation(authorized, folder.clone());
+            // A folder of this run only, for the files of its connectors.
+            let run_dir = if authorized.connectors().is_empty() {
+                None
+            } else {
+                static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let dir = folder.join(format!("run-{}-{n}", std::process::id()));
+                let prepared = std::fs::create_dir_all(&dir)
+                    .map_err(|e| format!("cannot prepare {}: {e}", dir.display()))
+                    .and_then(|()| self.dialect.prepare(authorized, &dir));
+                match prepared {
+                    Ok(env) => invocation.env_set.extend(env),
+                    Err(why) => {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        return recorder.finish(End::Unavailable(why), false, "");
+                    }
+                }
+                Some(dir)
+            };
             let mut parser = self.dialect.parser();
             let mut recorder = recorder;
             let policy = authorized.policy();
@@ -263,6 +393,9 @@ impl AgentProvider for CliProvider {
                 .await;
             for event in parser.end() {
                 events(recorder.push(event));
+            }
+            if let Some(dir) = run_dir {
+                let _ = std::fs::remove_dir_all(dir);
             }
             let mut result = recorder.finish(end, self.dialect.exit_confirms(), &stderr);
             if edit {
@@ -299,6 +432,14 @@ fn capabilities(
         scope,
         connectors: false,
     }
+}
+
+/// Takes the read-only tools of connectors too.
+fn with_connectors(capabilities: Capabilities) -> Capabilities {
+    let mut capabilities = capabilities;
+    capabilities.connectors = true;
+    capabilities.tools.insert(ToolClass::Connector);
+    capabilities
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -622,6 +763,29 @@ impl Dialect for Codex {
                 args.push(repository.path.display().to_string());
             }
         }
+        // Connectors: `--ignore-user-config` keeps the user's own servers out,
+        // `enabled_tools` exposes only the read-only tools, and `approve` lets
+        // those (and only those) run under `approval_policy=never`.
+        for connector in authorized.connectors() {
+            let key = format!("mcp_servers.{}", connector.id);
+            let quote = |text: &str| Value::String(text.to_owned()).to_string();
+            match Server::parse(&connector.server) {
+                Ok(Server::Stdio { command, args: server_args }) => {
+                    args.extend(["-c".into(), format!("{key}.command={}", quote(&command))]);
+                    args.extend(["-c".into(), format!("{key}.args={}", serde_json::json!(server_args))]);
+                }
+                Ok(Server::Remote { sse: false, url, token_env }) => {
+                    args.extend(["-c".into(), format!("{key}.url={}", quote(&url))]);
+                    if let Some(var) = token_env {
+                        args.extend(["-c".into(), format!("{key}.bearer_token_env_var={}", quote(&var))]);
+                    }
+                }
+                // Refused by `check_connectors`.
+                _ => continue,
+            }
+            args.extend(["-c".into(), format!("{key}.enabled_tools={}", serde_json::json!(connector.tools))]);
+            args.extend(["-c".into(), format!("{key}.default_tools_approval_mode=\"approve\"")]);
+        }
         if let Some(model) = authorized.task().model.as_deref().filter(|m| !m.trim().is_empty() && *m != "default") {
             args.push(format!("--model={}", model.trim()));
         }
@@ -632,6 +796,21 @@ impl Dialect for Codex {
 
     fn parser(&self) -> Box<dyn LineParser> {
         Box::new(CodexParser::default())
+    }
+
+    fn check_connectors(&self, authorized: &Authorized) -> Result<(), String> {
+        for connector in authorized.connectors() {
+            // A bare TOML key, so `-c mcp_servers.<id>...` reads as meant.
+            if !plain_id(&connector.id) {
+                return Err(format!("connector `{}`: Codex needs an id of letters, digits, - and _", connector.id));
+            }
+            if let Server::Remote { sse: true, .. } =
+                Server::parse(&connector.server).map_err(|e| format!("connector `{}`: {e}", connector.id))?
+            {
+                return Err(format!("connector `{}` uses SSE, which Codex does not take", connector.id));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -731,7 +910,13 @@ pub fn codex_with(program: PathBuf, env_pass: Vec<String>, allow_untested_versio
         minimum: Some(CODEX_MINIMUM),
         allow_untested_version,
         capabilities: with_edit(
-            capabilities(&[ToolClass::Read, ToolClass::Search], true, false, true, ScopeSupport::Advisory),
+            with_connectors(capabilities(
+                &[ToolClass::Read, ToolClass::Search],
+                true,
+                false,
+                true,
+                ScopeSupport::Advisory,
+            )),
             edit,
         ),
         dialect: Box::new(Codex),
@@ -763,6 +948,19 @@ impl Dialect for Gemini {
             args.push("--include-directories".into());
             args.push(repository.path.clone().into_os_string());
         }
+        // Connectors: their servers come from a settings file of this run
+        // (see `prepare`); only they may start, and only their read-only tools
+        // are allowed. Plan mode denies every other tool, MCP ones included.
+        if !authorized.connectors().is_empty() {
+            let ids: Vec<&str> = authorized.connectors().iter().map(|c| c.id.as_str()).collect();
+            args.push(format!("--allowed-mcp-server-names={}", ids.join(",")).into());
+            let tools: Vec<String> = authorized
+                .connectors()
+                .iter()
+                .flat_map(|c| c.tools.iter().map(move |tool| format!("mcp_{}_{tool}", c.id)))
+                .collect();
+            args.push(format!("--allowed-tools={}", tools.join(",")).into());
+        }
         // No resume: `--resume` takes an index or `latest`, not the session id
         // the `init` event reports, so the capability is not offered.
         if let Some(model) = authorized.task().model.as_deref().filter(|m| !m.trim().is_empty() && *m != "default") {
@@ -774,6 +972,21 @@ impl Dialect for Gemini {
     fn parser(&self) -> Box<dyn LineParser> {
         Box::new(GeminiParser::default())
     }
+
+    fn check_connectors(&self, authorized: &Authorized) -> Result<(), String> {
+        check_json_connectors(authorized, "Gemini CLI")
+    }
+
+    /// The servers go in a "system defaults" settings file of this run
+    /// (`GEMINI_CLI_SYSTEM_DEFAULTS_PATH`, the lowest settings layer), so an
+    /// administrator's system settings still apply and nothing of the user's
+    /// is changed.
+    fn prepare(&self, authorized: &Authorized, dir: &Path) -> Result<Vec<(String, String)>, String> {
+        let path = dir.join("settings.json");
+        let settings = serde_json::json!({ "mcpServers": json_servers(authorized) });
+        std::fs::write(&path, settings.to_string()).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        Ok(vec![("GEMINI_CLI_SYSTEM_DEFAULTS_PATH".into(), path.display().to_string())])
+    }
 }
 
 fn gemini_class(tool: &str) -> ToolClass {
@@ -783,7 +996,7 @@ fn gemini_class(tool: &str) -> ToolClass {
         "write_file" | "replace" | "edit" => ToolClass::Write,
         "run_shell_command" => ToolClass::Shell,
         "web_fetch" | "google_web_search" | "web_search" => ToolClass::Web,
-        name if name.contains("__") => ToolClass::Connector,
+        name if name.starts_with("mcp_") || name.contains("__") => ToolClass::Connector,
         _ => ToolClass::Other,
     }
 }
@@ -872,7 +1085,13 @@ pub fn gemini(program: PathBuf, env_pass: Vec<String>, allow_untested_version: b
         version_args: vec!["--version".into()],
         minimum: Some(GEMINI_MINIMUM),
         allow_untested_version,
-        capabilities: capabilities(&[ToolClass::Read, ToolClass::Search], true, false, true, ScopeSupport::Advisory),
+        capabilities: with_connectors(capabilities(
+            &[ToolClass::Read, ToolClass::Search],
+            true,
+            false,
+            true,
+            ScopeSupport::Advisory,
+        )),
         dialect: Box::new(Gemini),
         env_pass,
         folder: None,
@@ -918,10 +1137,29 @@ impl Dialect for Qwen {
             args.push(repository.path.clone().into_os_string());
         }
         // An empty list would mean the default tools: name one at least.
-        let tools = Self::tool_names(authorized);
-        args.push(
-            format!("--core-tools={}", if tools.is_empty() { "read_file".into() } else { tools.join(",") }).into(),
-        );
+        let mut tools: Vec<String> = Self::tool_names(authorized).into_iter().map(str::to_owned).collect();
+        if tools.is_empty() {
+            tools.push("read_file".into());
+        }
+        // Connectors: `--safe-mode` drops every server from settings and
+        // keeps only those of `--mcp-config`; `includeTools` exposes only the
+        // read-only tools, and only those are allowed, which plan mode lets
+        // through. Every other tool needs a confirmation, which plan mode
+        // blocks.
+        if !authorized.connectors().is_empty() {
+            let servers = serde_json::json!({ "mcpServers": json_servers(authorized) });
+            args.push(format!("--mcp-config={servers}").into());
+            let ids: Vec<&str> = authorized.connectors().iter().map(|c| c.id.as_str()).collect();
+            args.push(format!("--allowed-mcp-server-names={}", ids.join(",")).into());
+            let mcp: Vec<String> = authorized
+                .connectors()
+                .iter()
+                .flat_map(|c| c.tools.iter().map(move |tool| format!("mcp__{}__{tool}", c.id)))
+                .collect();
+            args.push(format!("--allowed-tools={}", mcp.join(",")).into());
+            tools.extend(mcp);
+        }
+        args.push(format!("--core-tools={}", tools.join(",")).into());
         if let Some(session) = &authorized.task().resume {
             args.push(format!("--resume={session}").into());
         }
@@ -933,6 +1171,10 @@ impl Dialect for Qwen {
 
     fn parser(&self) -> Box<dyn LineParser> {
         Box::new(ClaudeParser { open: BTreeMap::new(), classify: gemini_class })
+    }
+
+    fn check_connectors(&self, authorized: &Authorized) -> Result<(), String> {
+        check_json_connectors(authorized, "Qwen Code")
     }
 }
 
@@ -946,7 +1188,13 @@ pub fn qwen(program: PathBuf, env_pass: Vec<String>, allow_untested_version: boo
         version_args: vec!["--version".into()],
         minimum: Some(QWEN_MINIMUM),
         allow_untested_version,
-        capabilities: capabilities(&[ToolClass::Read, ToolClass::Search], true, true, true, ScopeSupport::Advisory),
+        capabilities: with_connectors(capabilities(
+            &[ToolClass::Read, ToolClass::Search],
+            true,
+            true,
+            true,
+            ScopeSupport::Advisory,
+        )),
         dialect: Box::new(Qwen),
         env_pass,
         folder: None,
