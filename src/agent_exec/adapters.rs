@@ -205,6 +205,21 @@ fn json_servers(authorized: &Authorized) -> serde_json::Map<String, Value> {
         .collect()
 }
 
+/// The prompt for the agent. A plan run is also told that reading is allowed:
+/// without it a real Codex plan run answered without reading the repository
+/// (#194). brok-sdk 0.10.0 does not say it yet.
+fn plan_prompt(authorized: &Authorized) -> String {
+    let text = authorized.prompt(super::event::redact);
+    if authorized.policy().mode != Mode::Plan || text.contains("Read and search the repositories") {
+        return text;
+    }
+    text.replacen(
+        "Answer with a numbered plan",
+        "Read and search the repositories below as much as you need (that is allowed and expected), then answer with a numbered plan",
+        1,
+    )
+}
+
 /// A provider that runs a program.
 pub struct CliProvider {
     id: String,
@@ -274,7 +289,7 @@ impl CliProvider {
             cwd: folder,
             env_pass: self.env_pass.clone(),
             env_set: self.dialect.env_set(),
-            stdin: Some(authorized.prompt()),
+            stdin: Some(plan_prompt(authorized)),
         }
     }
 }
@@ -334,7 +349,7 @@ impl AgentProvider for CliProvider {
 
     fn run<'a>(&'a self, authorized: &'a Authorized, events: Sink<'a>, cancel: Cancel) -> BoxFuture<'a, TaskResult> {
         Box::pin(async move {
-            let recorder = Recorder::new(authorized);
+            let recorder = Recorder::new(authorized, super::event::redact);
             if authorized.provider() != self.id {
                 let why = format!("this authorization is for `{}`, not `{}`", authorized.provider(), self.id);
                 return recorder.finish(End::Unavailable(why), false, "");

@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Changed
+
+- Agent execution: the provider contract now comes from `brok-sdk` 0.10.0 (`brok_sdk::agent_execution`), so a shard can implement a provider; brok-agent re-exports it at the old paths and passes its `redact_secrets` as the redactor. `brok-sdk` goes from 0.7.0 to 0.10.0 (#194).
+
 ### Fixed
 
 - Agent execution: Codex plan runs could answer that the repository was outside their workspace without reading it. Codex now gets each repository with `--add-dir` in every mode (still read-only under `--sandbox read-only`), and plan prompts say reading is allowed. Verified with real Codex 0.169.0 and Claude Code 2.1.353 read-only and plan runs; the ignored real-agent test now fails when an agent answers without a tool call (#194).
