@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/brokspace-on-dark.svg">
-    <img src=".github/assets/brokspace.svg" alt="Brokspace" height="44">
+    <img src="https://raw.githubusercontent.com/brokspace/brok-agent/staging/.github/assets/brokspace.svg" alt="Brokspace" height="44">
   </picture>
 </p>
 # brok-agent
@@ -107,7 +107,7 @@ shards:
 | `orchestration.max_parallel` / `max_model_calls` / `timeout_seconds` | `2` / `4` / `120` | Models asked at once in a panel, calls one question may cost (a workflow that needs more is refused before the first call), and seconds the steps before the answer may take. |
 | `orchestration.rules` | `[]` | `[{ skill: true, min_chars: 4000, role: reviewer }]`: the first rule whose conditions all hold sends the task to that role (`primary`, `planner`, `reviewer` or `synthesizer`, set in `llm.roles`). An explicit `--provider` always wins. |
 | `orchestration.local_only_roles` | `[]` | Roles that only a provider on this machine (a loopback address) may serve; a rule that would break this is skipped, never overridden. |
-| `orchestration.classifier.enabled` | `false` | A local model guesses what a question is about and may pick a role from it. Needs `orchestration.enabled`, a build with `--features onnx` and model files on this machine: see [the task classifier](docs/task-classifier.md), with `model_dir`, `variant`, `min_confidence`, `min_margin` and `timeout_ms`. |
+| `orchestration.classifier.enabled` | `false` | A local model guesses what a question is about and may pick a role from it. Needs `orchestration.enabled`, a build with `--features onnx` and model files on this machine: see [the task classifier](https://github.com/brokspace/brok-agent/blob/staging/docs/task-classifier.md), with `model_dir`, `variant`, `min_confidence`, `min_margin` and `timeout_ms`. |
 
 With events, an idle workspace costs no `git` process at all (polling starts about three per repository every
 `watch_interval_secs`). Directories that are ignored by git, hidden build output (`node_modules`, `target`, `dist`,
@@ -277,7 +277,7 @@ model is told to use only what the conversation says and to write `none` rather 
   after a restart of the agent the summary is rebuilt from the history the client sends.
 - **Measured, not assumed.** Each compaction logs the estimated tokens before and after, the turns summarized
   and whether a model was asked (counts only). `cargo test compaction_benchmark -- --nocapture` prints the
-  reduction on synthetic development conversations ([docs/benchmarks.md](docs/benchmarks.md#conversation-compaction)).
+  reduction on synthetic development conversations ([docs/benchmarks.md](https://github.com/brokspace/brok-agent/blob/staging/docs/benchmarks.md#conversation-compaction)).
   The tests use a fake summarizer and a local fake server: no network.
 
 ```yaml
@@ -420,7 +420,7 @@ end with the agent.
 
 brok-agent can ask an installed coding agent (Claude Code, Codex, Gemini CLI, Qwen Code, or a program you
 declare) to do one bounded task inside named repositories
-([#28](https://github.com/brokspace/brok-agent/issues/28), [decision record](docs/adr/0001-agent-execution-providers.md)).
+([#28](https://github.com/brokspace/brok-agent/issues/28), [decision record](https://github.com/brokspace/brok-agent/blob/staging/docs/adr/0001-agent-execution-providers.md)).
 `brok work <task>` (brok 0.37 and newer) uses it for the planning steps of `/work`. It is **off unless you switch a
 provider on** in your own `agent-exec.json`, in the Brokspace config folder (`$BROK_CONFIG_DIR`, else
 `$XDG_CONFIG_HOME/brokspace`, else `~/.config/brokspace`); a repository's `brok.yml` cannot declare one. With no
@@ -517,6 +517,6 @@ aarch64), attaches them with `.sha256` files and prints the `releases` block to 
 
 ## License
 
-Licensed under the [MIT license](LICENSE). Releases up to v0.12.0 remain available under `MIT OR Apache-2.0`.
+Licensed under the [MIT license](https://github.com/brokspace/brok-agent/blob/staging/LICENSE). Releases up to v0.12.0 remain available under `MIT OR Apache-2.0`.
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this
 crate by you shall be licensed under the MIT license, without any additional terms or conditions.
