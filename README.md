@@ -416,13 +416,29 @@ the level, and runs no tools.
 them, as with every topic on the bus. The last 50 ended runs stay in the list; runs live in memory and
 end with the agent.
 
-## Agent-execution providers (contract only)
+## Agent-execution providers
 
-`src/agent_exec/` is the contract for asking an installed coding agent (Claude Code, Codex, or a program you
+brok-agent can ask an installed coding agent (Claude Code, Codex, Gemini CLI, Qwen Code, or a program you
 declare) to do one bounded task inside named repositories
 ([#28](https://github.com/brokspace/brok-agent/issues/28), [decision record](docs/adr/0001-agent-execution-providers.md)).
-It is **not wired**: no setting turns it on, no event starts it, and questions, runs and reviews behave exactly
-as before. It is the part `/work` ([brok#77](https://github.com/brokspace/brok/issues/77)) will call.
+`brok work <task>` (brok 0.37 and newer) uses it for the planning steps of `/work`. It is **off unless you switch a
+provider on** in your own `agent-exec.json`, in the Brokspace config folder (`$BROK_CONFIG_DIR`, else
+`$XDG_CONFIG_HOME/brokspace`, else `~/.config/brokspace`); a repository's `brok.yml` cannot declare one. With no
+file, or nothing enabled, the agent does not even subscribe to `agent:exec`.
+
+```json
+{
+  "providers": {
+    "claude": { "kind": "claude", "enabled": true },
+    "gemini": { "kind": "gemini", "enabled": true }
+  },
+  "connectors": { "github": { "enabled": true, "read_only_tools": ["search_issues"] } }
+}
+```
+
+`kind` is `claude`, `codex`, `gemini`, `qwen` or `command` (with an absolute `path`); `env_pass` lists the variable
+names a provider may see. `connectors` hands integrations installed with `brok integration add` to a run, only the
+tools listed in `read_only_tools`. Then `brok restart` and `brok work --providers`.
 
 - A run needs a policy envelope: level (default, guided, copilot, autonomous), mode (`read-only`, `plan`, or
   `edit` where you turned it on), repositories of one Meta Workspace, allowed tool classes, a time, output and optional token
@@ -442,8 +458,7 @@ as before. It is the part `/work` ([brok#77](https://github.com/brokspace/brok/i
   `agent:exec.approval` with `approve`: then they are committed to a new branch `brok/exec/<task id>`; your
   working tree, index and `HEAD` are not touched. A connector tool that writes must also be approved by name
   (`approved_tools: ["connector/tool"]`).
-- Tools from connector-type shards (MCP integrations, [brok#87](https://github.com/brokspace/brok/issues/87))
-  have a slot (`ToolConnector`, an empty registry); no adapter takes them yet.
+- Gemini CLI and Qwen Code run read-only and plan only; like Codex, their scope is advisory.
 
 ## Guardrails
 
