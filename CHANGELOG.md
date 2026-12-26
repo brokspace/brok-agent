@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.15.2] - 2026-12-26
+
+### Changed
+
+- Bump openssl from 0.10.82 to 0.10.83 (#215)
+- Bump tokio from 1.54.2 to 1.55.0 (#216)
+- Bump brok-sdk from 0.10.0 to 0.10.2 (#213)
+- Bump thiserror from 2.0.21 to 2.0.24 (#214)
+
 ## [0.15.1] - 2026-12-22
 
 ### Changed
