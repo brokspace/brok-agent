@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.15.3] - 2027-01-01
+
+### Changed
+
+- Bump actions/create-github-app-token from 3.4.0 to 3.5.0 (#221)
+
 ## [0.15.2] - 2026-12-26
 
 ### Changed
